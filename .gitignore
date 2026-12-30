@@ -1,0 +1,8 @@
+# Built output (build.cmd, installer\build-setup.cmd, driver\frameserver\build-catalog.cmd)
+/build/
+# Recordings and captures (large, raw), private backups and logs
+/captures/
+/private-backups/
+*.log
+# The sources of others that the build needs: see README.md (Building)
+/third_party/

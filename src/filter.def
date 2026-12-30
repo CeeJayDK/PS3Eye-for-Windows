@@ -1,0 +1,7 @@
+LIBRARY ps3eye-camera.ax
+EXPORTS
+    DllGetClassObject   PRIVATE
+    DllCanUnloadNow     PRIVATE
+    DllRegisterServer   PRIVATE
+    DllUnregisterServer PRIVATE
+    SettingsW

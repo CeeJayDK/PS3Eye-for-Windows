@@ -1,0 +1,7 @@
+#include <windows.h>
+#include "version.h"
+
+#define FILE_DESC "PS3 Eye microphone clean-up"
+#define FILE_NAME "ps3eye-mic.dll"
+#define FILE_TYPE VFT_DLL
+#include "version.rc2"

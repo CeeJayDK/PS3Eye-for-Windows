@@ -1,0 +1,26 @@
+#include <windows.h>
+#include "ui.h"
+#include "version.h"
+
+IDD_PAGE DIALOGEX 0, 0, 488, 190
+STYLE DS_SETFONT | DS_CONTROL | WS_CHILD
+FONT 9, "Bahnschrift", 400, 0, 0x1
+BEGIN
+END
+
+IDD_WINDOW DIALOGEX 0, 0, 488, 190
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "PS3 Eye Camera settings"
+FONT 9, "Bahnschrift", 400, 0, 0x1
+BEGIN
+END
+
+STRINGTABLE
+BEGIN
+    IDS_TITLE "PS3 Eye Camera"
+END
+
+#define FILE_DESC "PS3 Eye Camera (DirectShow video source)"
+#define FILE_NAME "ps3eye-camera.ax"
+#define FILE_TYPE VFT_DLL
+#include "version.rc2"

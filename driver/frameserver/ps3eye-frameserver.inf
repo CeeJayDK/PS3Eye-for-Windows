@@ -1,0 +1,77 @@
+; ps3eye-frameserver.inf
+; The PS3 Eye camera interface (MI_00) on Windows' inbox WinUSB driver, as ps3eye-winusb.inf, plus a Frame Server
+; custom media source (ps3eye-mfsource.dll), so the Windows Camera app and Media Foundation apps see the camera.
+; 64-bit Windows only. The microphone interface (MI_01) is not matched and keeps Windows' USB audio driver.
+; Microsoft documents a WHQL requirement for custom media source packages. Self-signed works on Windows 10; Windows 11 is untested.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = USBDevice
+ClassGuid   = {88BAE032-5A81-49f0-BC3D-A4FF138216D6}
+Provider    = %ProviderName%
+CatalogFile = ps3eye-frameserver.cat
+DriverVer   = 12/27/2026,1.1.0.13  ; build-catalog.cmd writes the day and our version here
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+ps3eye-mfsource.dll = 1
+
+[Manufacturer]
+%ManufacturerName% = Devices, NTamd64
+
+[Devices.NTamd64]
+%DeviceName% = PS3Eye_Install, USB\VID_1415&PID_2000&MI_00
+
+[PS3Eye_Install]
+Include   = winusb.inf
+Needs     = WINUSB.NT
+CopyFiles = PS3Eye_Source_Copy
+AddReg    = PS3Eye_Source_COM
+
+[PS3Eye_Install.Services]
+Include = winusb.inf
+Needs   = WINUSB.NT.Services
+
+[PS3Eye_Install.HW]
+AddReg = PS3Eye_AddReg
+
+[PS3Eye_AddReg]
+; WinUSB creates and enables one device interface per GUID here: CL-Eye's (which the camera code looks for), then
+; KSCATEGORY_VIDEO_CAMERA, where Media Foundation programs look. Not KSCATEGORY_VIDEO and KSCATEGORY_CAPTURE: DirectShow
+; programs list those too, but can't open this camera that way (Discord); they have the filter's own entries.
+HKR,,DeviceInterfaceGUIDs,0x00010000,"{4CFF9941-D72F-4951-9291-03D8FC97FE30}","{E5323777-F976-4f5b-9B55-B94699C46E44}"
+
+[PS3Eye_Install.Interfaces]
+AddInterface = {E5323777-F976-4f5b-9B55-B94699C46E44},,PS3Eye_Camera_Interface
+
+[PS3Eye_Camera_Interface]
+AddReg = PS3Eye_Camera_Interface_AddReg
+
+[PS3Eye_Camera_Interface_AddReg]
+HKR,,CLSID,,%ProxyVCap.CLSID%
+HKR,,CustomCaptureSourceClsid,,%Source.CLSID%
+HKR,,FriendlyName,,%CameraName%
+
+[PS3Eye_Source_Copy]
+ps3eye-mfsource.dll,,,0x00004000
+
+[PS3Eye_Source_COM]
+HKCR,CLSID\%Source.CLSID%,,,%SourceDesc%
+HKCR,CLSID\%Source.CLSID%\InprocServer32,,0x00020000,%13%\ps3eye-mfsource.dll
+HKCR,CLSID\%Source.CLSID%\InprocServer32,ThreadingModel,,Both
+
+[Strings]
+ProviderName      = "CeeJay.dk"
+ManufacturerName  = "CeeJay.dk"
+DeviceName        = "PS3 Eye Camera"
+DiskName          = "PS3 Eye Camera driver"
+CameraName        = "PS3 Eye Camera (CeeJay.dk, Media Foundation)"  ; until the settings app numbers it: src\names.h
+SourceDesc        = "PS3 Eye Camera media source"
+ProxyVCap.CLSID   = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+Source.CLSID      = "{6E2A4C63-7F3B-4E0B-9B52-3D0C2E5A9E01}"

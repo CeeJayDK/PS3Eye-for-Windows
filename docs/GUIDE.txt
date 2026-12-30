@@ -1,0 +1,328 @@
+PS3 Eye Camera for Windows 10 and 11
+by CeeJay.dk (https://ceejay.dk)
+New versions and source code: https://github.com/CeeJayDK/PS3Eye-for-Windows
+
+Makes the PlayStation 3 Eye camera (and its microphone) work in every Windows app:
+Discord, OBS, Zoom, Teams, browsers, VLC, and older 32-bit programs. CL-Eye is not needed.
+
+
+INSTALLING
+
+1. Plug the camera into a USB port (a port on the PC itself works best, not a hub).
+2. Run the setup (PS3EyeCamera-Setup and its version number) and click through it. Windows asks once for permission.
+   Windows may first say that it protected your PC, because the setup isn't signed with a paid certificate:
+   click More info, then Run anyway.
+   "Windows Camera app and other modern apps" adds the camera to programs that don't list DirectShow cameras.
+3. Unplug the camera and plug it in again.
+4. Open "PS3 Eye Camera" from the Start menu to see the picture.
+
+If CL-Eye is already installed, its driver is kept: both work with this camera.
+
+
+THE SETTINGS APP
+
+Start menu > PS3 Eye Camera. Changes apply at once, also in apps that are using the camera,
+and are remembered.
+
+  Cameras          Each attached camera has a tab in the title bar, as in a browser. Click it, or
+                   press Ctrl+Tab. If they don't all fit, scroll them with the arrows or the mouse
+                   wheel. Point at a tab to see its USB port.
+  Renaming a camera   Right-click its tab, press F2, or click Rename this camera on the Camera
+                   tab. The name is for the camera and its microphone, in every program's list.
+                   Without one they are "PS3 Eye Camera 1 (CeeJay.dk)", 2 and so on. Windows may ask for
+                   administrator rights; without them only DirectShow programs show the new name.
+                   Restart programs that are open, and pick the camera again if they lost it.
+  Preview          (title bar) Shows the camera. While the preview runs, other apps can't use the camera,
+                   unless they already have it: then the preview shows what that app gets.
+  Pick a white spot   (White balance tab) Click it, then click something white or grey in the picture. The colours
+                   are corrected so that spot is neutral: the mean of 13 x 13 pixels around it. Sets White balance to Manual.
+  Full screen      The four corners in the title bar. Or double-click the picture, or press F11.
+                   Esc goes back. On the Sound tab it shows the sound graph instead.
+  Copy the picture   The two sheets in the title bar, or Ctrl+C: puts the picture on the
+                   clipboard, with all settings applied, ready to paste into another program.
+  Preview mode     The menu next to Preview: the resolution and frame rate this preview
+                   asks for (other apps choose their own). 640 x 360 shows the middle of the
+                   640 x 480 picture, as an app that asks for that gets it.
+  Under the picture, on every tab: how old the picture and the sound are when an app gets them,
+  and how far apart. The picture's delay is half the exposure plus half a frame, the sound's is
+  what Windows and Less noise need. People notice sound that is more than about 125 ms late.
+  With the Noise filter on, also how many frames it averages. When another app uses the camera,
+  also its name and the resolution and frame rate it chose.
+
+  The settings are on tabs: Camera, White balance, Processing, Picture, Sound and About, in
+  the order the picture goes through them. Each camera has its own, for its microphones too: you
+  change those of the camera shown in the title bar, and Defaults resets only those. A camera also
+  remembers what the automatic settings had found, and starts from there next time.
+  The - and + buttons beside a slider move it by one step. A double click or a right click on a
+  slider puts that one back to its default.
+
+CAMERA
+  Keep detail in the brightest parts   Lamps and windows keep their detail up to twice as far
+                   before they turn plain white. The very brightest lose their colour. In exchange bright
+                   parts get a little less contrast. The noise stays practically the same.
+
+  Two exposures in turn (HDR)   For a window or a lamp in the picture: every second picture is taken
+                   darker, and what is blown out in the bright one comes from the darker one. If a
+                   colour is blown out there too, it is worked out from the others. With automatic
+                   exposure it only happens while something is too bright, and the darker picture is
+                   only as dark as that takes: 2 to 8 times. The frame rate stays the same. Things
+                   that move fast can look a little grainier. Off at first; not with Low latency,
+                   nor over 250 pictures a second.
+
+  Low latency      For eye and motion tracking and lag measurement: automatic exposure is kept
+                   under 2 ms, Light flicker and the Noise filter are off. The picture is
+                   darker and grainier in dim light; more light helps.
+
+  Automatic exposure and gain   Keeps the picture bright enough, with the brightest parts close to
+                   white where the scene allows it. Turn it off to set Exposure
+                   and the gains yourself (more gain: brighter, but more grain). While it is on,
+                   the settings app's sliders show what it chose. Turning it off keeps exactly
+                   those values, so the picture stays the same.
+  Gain, Digital gain   Gain is the sensor's own. Digital gain brightens the picture afterwards,
+                   and is kinder to bright areas. Automatic uses up to 4x Gain and then
+                   Digital gain, as more Gain than that only blows out bright areas.
+  Light flicker    Lamps flicker with the mains: 50 Hz in Europe and most of the world, 60 Hz in
+                   the Americas and some of Asia. Automatic picks it from your Windows region.
+                   This removes rolling bands, as long as Automatic exposure is on.
+                   Tip: with 50 Hz mains, 50 fps gets twice the light of 60 fps with no bands
+                   at all; with 60 Hz mains, 60 or 30 fps. Fluorescent tubes flicker least
+                   at 50 fps or less, where the exposure can be 20 ms.
+                   Need it faster? With 50 Hz mains 100 fps also keeps step with the lamps, and
+                   with 60 Hz mains 120 fps: the light is the same in every picture. In bright
+                   light the exposure is short, and faint bands can then stand still.
+  In dim light: longer exposure, flicker bands removed   In dim light the exposure may use the
+                   whole frame (less grain); the light's rolling bands are then removed in
+                   software. That works best with one kind of lamp in the picture. On by
+                   default. Turn it off if bands show in the dark.
+  Fast frame rates: flicker of tube lights removed   Above 50 fps no exposure is long enough to
+                   even out all of a fluorescent tube's flicker. This learns the rest in each
+                   part of the picture and takes it out, within about a second. On by default;
+                   it does nothing where there is no such light.
+  Histogram        How much of the picture is dark (left) and bright (right), as the camera gives it:
+                   before the Picture tab's adjustments, which have a histogram of their own. A
+                   pile at the right end is blown out. The text says how much was too bright for
+                   the camera itself: lower the exposure to get that back.
+  Let the cameras sleep while no app uses them   Only in the settings app, and off at first. A
+                   camera that nothing uses falls asleep after some seconds and uses less power;
+                   its blue light stays on. An app that opens the camera or its microphone wakes it. Windows
+                   asks for administrator rights; then unplug all PS3 Eyes and plug them in again,
+                   as it takes effect only then. It also lets other USB
+                   devices sleep ("USB selective suspend" in the power plan). Turning it off puts
+                   everything back. Untick and tick it again after moving a camera to another USB port.
+WHITE BALANCE
+  White balance    Automatic: the camera makes grey things grey (works in most rooms).
+                   Light colour (Kelvin): pick your bulbs' colour, for example 2700 K for warm
+                   white bulbs, 4000 K for neutral white, 6500 K for daylight. It moves in
+                   100 K steps, as bulbs are sold. On Automatic the settings app shows
+                   which light colour it found there.
+                   Manual: set Red, Green and Blue yourself, or use Pick a white spot.
+                   Switching from Automatic keeps what it found.
+PROCESSING
+  In the order it is done to the picture.
+  Dark frame subtraction   Every sensor has a faint fixed pattern (stripes, specks) that shows
+                   in dim light at high gain. Cover the lens completely (for example a cap of
+                   foil under a cloth) and click Capture dark frames: the camera measures the
+                   pattern, for the mode the preview is in (half a minute) or for every mode, that
+                   one first (about eight minutes), and from then on it is removed. With
+                   several PS3 Eyes each has its own; the text next to the button says which
+                   camera. A camera keeps its dark frames, bias frames and number (Camera 1, Camera 2)
+                   when you plug it into another USB port: a PS3 Eye has no serial number, so the
+                   driver knows it by its sensor's own pattern. For that it films for half a
+                   second the first time a camera is used after it was plugged in or the PC started
+                   or slept. Its settings are locked during the capture, but you
+                   can pick another camera in the title bar and set that one up.
+                   Capture again if the camera gets much warmer or colder.
+                   Until then the app helps itself: when it first sees a camera without dark frames
+                   it takes bias frames, which show what the electronics add. That takes up to
+                   three minutes, once, with the lens open; Stop ends it. They remove the stripes and
+                   part of the specks. Dark frames are better, most of all at 75 frames.
+  Calibrate for dim light   In dim light every pixel also shows a little too much or too little,
+                   which looks like grain that stays in place when nothing moves. Dark frames
+                   can't show that, because it needs some light. Show a white picture on a phone
+                   at its lowest brightness, with automatic brightness off and the screen set to
+                   stay on, lay the lens flat on the middle of it, cover both with a cloth, and
+                   click Calibrate for dim light. It takes about a minute, once for each camera,
+                   and says so if the screen is too bright or its light changes. From
+                   then on about half of that grain is gone at 640 x 480 at 30, 60 and 75
+                   frames; at 320 x 240 and at 15, 33 and 40 frames it does less. It belongs to
+                   dark frame subtraction: that switch turns both on and off. Take dark frames
+                   before it. It costs 5 to 10 % of one processor core.
+  Show             The picture, or the camera's own noise pattern as a grey picture, amplified:
+                   the saved dark frames, or live bias frames. Those use the shortest exposure, so
+                   they show the electronics' noise and the lens can stay open. Dark minus bias
+                   frames leaves what the sensor itself adds; give it half a minute. How much each pixel
+                   changes shows noise, flicker and movement, compared with what is usual for its
+                   colour and brightness: black never changes, white changes most. The same for bias frames shows the electronics alone, and One bias frame
+                   less their mean shows that moment's noise. At 640 x 480 the views of bias frames
+                   start with 8 extra rows of the sensor that never see light. The line under
+                   the picture gives the numbers. It changes only this window, not other apps.
+  Noise filter     Removes grain in dim light. Moving things are kept sharp and leave no trail.
+                   In a picture that stands still, fine detail comes back after a few frames.
+                   Strength: more removes more grain.
+  Automatic: stronger the less light there is   Averages as many frames as the noise calls for:
+                   a few in good light, up to 100 in the dark, until the grain is too faint to
+                   see. Dark parts of a picture get more than bright ones. Strength then moves by
+                   itself and shows how strong the filter is now. Turning automatic off keeps that,
+                   for you to change: the same number of frames everywhere, from 2 to 100.
+  Lens shading correction   The lens makes the corners darker. On by default with a built-in
+                   calibration at strength 6. Calibrate... measures your own camera:
+                   point the camera at an evenly lit white wall or sheet of paper, close enough
+                   to fill the picture, and click Calibrate.
+  Sharper detail   A better way of turning the sensor's colour dots into a picture. Leave on.
+PICTURE
+  The adjustments work like MonitorMage's. They are done on the PC and don't change the camera's
+  noise. The graph shows what they do: the picture's histogram with the curve over it, from
+  black on the left to white on the right. On the dotted line nothing changes; red, green and
+  blue part when a colour is changed. The histogram is of the finished picture.
+  Brightness       Moves everything up or down by the same amount.
+  Contrast         Bright parts brighter and dark parts darker, or the other way. Black stays
+                   black and white stays white. It moves Shadows and Highlights.
+  Pivot            Which tone contrast leaves alone. Higher: a brighter picture.
+  Shadows, Highlights   Brighten or darken only that part.
+  Gamma (mid)      Brightens or darkens the middle tones; black and white stay.
+  Warmth, Magenta-green   Tint the picture. For the colour of the room's light use the
+                   White balance tab instead.
+  Saturation, Hue  How strong the colours are, and which way they turn.
+  Vibrance         Like Saturation, but the stronger a colour already is, the less it changes, so
+                   pale colours come alive and strong ones don't blow out.
+  Camera look      How tones are drawn. 0 is the sensor's own way, which is flat and has a grey black.
+                   100 is like a Canon or Nikon: deeper black, more contrast in the middle, and
+                   bright parts that fade gently to white. Up to 200 for more of it.
+  Automatic levels   Makes the darkest part of the picture black and the brightest white, when the
+                   scene doesn't fill the range by itself: fog, a flat wall, little contrast. Colours
+                   stay as they are. It follows slowly, and raises contrast 2.5 times at most.
+  Black point, White point   The same by hand: what is this dark becomes black, what is this bright
+                   becomes white. On automatic they show what it found, and turning automatic off
+                   keeps that. To move the middle use Gamma.
+  LumaSharpen      Makes edges and fine detail crisper, by CeeJay.dk's LumaSharpen from SweetFX. Off at
+                   first. Normal is the finest. Wider sharpens coarser detail and brings out less grain.
+                   Pyramid is a little stronger. Strength: how much. Limit: the most a pixel may change;
+                   lower it if edges get bright or dark lines. It sharpens grain too, so use it with the
+                   noise filter. It works on the finished picture, on brightness only.
+  Adjustments on   Turn it off for a moment to compare. The values are kept.
+  Reset adjustments   Puts only these back.
+  Mirror, Upside down   Flip the picture.
+  Defaults         Puts every setting back.
+SOUND
+  Clean up the sound   Removes noise and combines the camera's four microphones into one clear
+                   sound, for every app that uses the microphone. Turn it off to give apps the
+                   four microphones as they are, for example to record with an array program.
+  Less noise       Neural network: a small program trained on voices in all kinds of noise. The
+                   clearest voice, and it lowers sudden noise such as a passing car or a fan at
+                   once. It takes music for noise and lowers it a little; use another choice then.
+                   After combining: keeps held notes and music. A fan that starts is lowered after
+                   two to four seconds, a steady whine after about ten.
+                   Each microphone, then combined: the same, but the noise that is left sounds
+                   smoother. More work for the PC.
+                   Off: only combined.
+                   Adds delay: 22 ms for the neural network, 10 ms for the others. The line under
+                   the picture says how late the sound is in all, and how long after the picture.
+                   Rest the mouse on any setting that matters for delay to read what it adds.
+                   The camera's own tones while it films (960 Hz at 60 fps) are removed as well,
+                   after about eight quiet seconds, also with Less noise off.
+  Strength         How much of the noise goes. 25 suits most rooms. Higher makes pauses quieter,
+                   but thins out soft sounds and the ends of words; lower sounds more natural.
+  Voice filter     Removes rumble below the voice. Turn it off for music. Cuts below: 100 Hz
+                   suits most voices; higher removes more, but thins out deep voices.
+                   A yellow sign with a ! on the camera's tab in the title bar, and here on Sound, means
+                   that something is wrong: the tab says what. Fix the microphone can only be clicked
+                   while there is something to fix.
+                   If the tab says the clean-up isn't set up on this microphone, click Fix the
+                   microphone: moving the camera to another USB port makes it a new one to Windows.
+                   A stuck one gets both with one click.
+                   Needs 64-bit Windows. A few apps ask for the untouched microphone and get that.
+  The graph        On this tab it takes the picture's place: the last 10 seconds of one microphone,
+                   untouched, and of what apps get. On top the levels: the gap between quiet and
+                   loud moments is the voice above the noise. Below, time across and pitch upwards,
+                   brighter is louder: hiss is an even haze, a whine a level line, a voice stripes.
+                   Record a test, play it and move Strength until the haze is gone but the voice's
+                   stripes are not. Removed noise is what the noise filter takes away: it should be
+                   haze, and clear stripes in it are voice that you lose. Show, at the bottom of
+                   the tab, picks which of the three you see; the others then get more room.
+  Microphone level   The microphone volume in Windows. The bars show what apps get on each of
+                   the microphone's four channels: all the same while the clean-up is on.
+  Sound settings...  Opens Windows' sound settings.
+  Record a test    Records 10 seconds of the untouched microphones, or less if you press Stop,
+                   then plays them over and over with the clean-up. Change the settings while it
+                   plays: you hear each change at once, on the same words. Talk with a few pauses,
+                   because noise is easiest to hear in them. Headphones work best. The settings
+                   are also changed for your apps. The recording is never saved to a file.
+  Play what is     While the test plays, you hear only what the noise filter takes away. It should
+  removed          sound like noise, with at most a faint voice in it. If you can follow the words,
+                   the filter cuts too much: lower Strength or try another kind under Less noise.
+                   Apps never get this sound. Rumble and the video's whine are not part of it.
+
+
+THE LIGHTS
+
+  Blue             The camera has power. It is always on.
+  Red, steady      The camera is recording.
+  Red, blinking    Only the microphone is recording: one second on, one second off.
+                   It also does this while the settings app is open: its level bars listen.
+
+There is no setting to turn the red light off, so nobody else can hide a recording that way.
+If a program is forced to end or crashes while the camera records, the red light can stay on
+although nothing records. It goes out when a program uses the camera again and closes.
+Blue still on when the PC is off? The PC keeps its USB ports powered. Many PCs have a BIOS setting
+that stops that, called Deep Sleep, ErP or USB power in S5.
+It has limits: apps that ask for the untouched microphone don't make it blink, nor does the
+microphone on 32-bit Windows, and a program written to spy could switch it off.
+
+
+TESTING PICTURE AND SOUND
+
+  Picture: the settings app's Full screen.
+  Picture and sound together: VLC (videolan.org): Media > Open Capture Device, choose
+  DirectShow, Video device "PS3 Eye Camera 1 (CeeJay.dk)", Audio device "Microphone (PS3 Eye Camera 1)",
+  click Play.
+  Sound only: Windows Sound settings > Input > PS3 Eye Camera 1 > Test your microphone.
+
+
+IN YOUR APPS
+
+Choose "PS3 Eye Camera 1 (CeeJay.dk)" as the camera and "Microphone (PS3 Eye Camera 1)" as the
+microphone, or your own names:
+  Discord: User Settings > Voice & Video.
+  OBS: Sources > + > Video Capture Device > PS3 Eye Camera 1 (CeeJay.dk).
+  Browsers: the camera icon in the address bar, or the site's own settings.
+Number 1 and 2 are always in the list; the numbers are those of the tabs in the settings app. A
+program that asks for a camera that isn't plugged in gets no picture, not the other camera's.
+"PS3Eye Camera" without a number is CL-Eye's.
+Resolutions: 640 x 480 at up to 120 frames per second, 320 x 240 at up to 375, and 640 x 360
+(16:9, the middle of the same picture) at up to 120. A program picks one itself or lets you choose.
+
+
+IF SOMETHING IS WRONG
+
+  "The camera is in use by an app that doesn't share its picture": another app has the
+      camera. Close it, or turn its camera off.
+  "No PS3 Eye found": plug the camera in again, in another USB port if it still isn't found.
+  "The camera sends no picture", or it doesn't wake from sleep: unplug it and plug it in again.
+      A camera that stops sending is started again by itself after 2 to 4 seconds; this is for when
+      that doesn't help.
+      If it happens again, turn off Let the cameras sleep (Camera tab).
+  No sound, or the microphone is missing or has an error in Device Manager: click Fix the
+      microphone (Sound tab). It switches the camera off and on in Windows, which needs
+      administrator rights and up to half a minute. If that doesn't help, unplug the camera
+      and plug it in again.
+  The picture is too yellow or blue: set White balance to Automatic, or use Pick a white spot.
+  A lamp in the picture looks light blue-green: set White balance to Automatic or Light colour.
+  Rolling bands in the picture: Light flicker on Automatic (or your mains: 50 or 60 Hz), and
+      Automatic exposure on.
+
+
+UNINSTALLING
+
+Windows Settings > Apps > PS3 Eye Camera > Uninstall. This removes the camera driver this
+setup installed (not CL-Eye's), the cameras from apps, and the microphone's name and
+clean-up. Your settings stay in the registry under HKEY_CURRENT_USER\Software\PS3 Eye Camera.
+
+
+THANKS
+
+The microphone's neural network is RNNoise by Jean-Marc Valin and others (Xiph.Org, Mozilla,
+Amazon). Talking to the camera builds on PS3EYEDriver by Eugene Zatepyakin and others, and on the
+Linux driver for the PS3 Eye by Jim Paris, Antonio Ospite, Jean-Francois Moine and others.
+
+This program is free software under the GNU General Public License, version 2 or later. The
+licences are in "Licence.txt" and "Third-party licences.txt", next to this guide.

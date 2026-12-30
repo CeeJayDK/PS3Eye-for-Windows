@@ -1,0 +1,45 @@
+; ps3eye-winusb.inf
+; Binds the camera interface (MI_00) of the Sony PS3 Eye to Windows' inbox WinUSB driver.
+; The microphone interface (MI_01) is not matched and keeps Windows' inbox USB audio driver.
+; No files are copied: WinUSB is part of Windows.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = USBDevice
+ClassGuid   = {88BAE032-5A81-49f0-BC3D-A4FF138216D6}
+Provider    = %ProviderName%
+CatalogFile = ps3eye-winusb.cat
+DriverVer   = 12/18/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Devices, NTamd64, NTx86, NTarm64
+
+[Devices.NTamd64]
+%DeviceName% = PS3Eye_Install, USB\VID_1415&PID_2000&MI_00
+
+[Devices.NTx86]
+%DeviceName% = PS3Eye_Install, USB\VID_1415&PID_2000&MI_00
+
+[Devices.NTarm64]
+%DeviceName% = PS3Eye_Install, USB\VID_1415&PID_2000&MI_00
+
+[PS3Eye_Install]
+Include = winusb.inf
+Needs   = WINUSB.NT
+
+[PS3Eye_Install.Services]
+Include = winusb.inf
+Needs   = WINUSB.NT.Services
+
+[PS3Eye_Install.HW]
+AddReg = PS3Eye_AddReg
+
+[PS3Eye_AddReg]
+; Same interface GUID as the CL-Eye driver, so the camera code finds the device with either driver.
+HKR,,DeviceInterfaceGUIDs,0x00010000,"{4CFF9941-D72F-4951-9291-03D8FC97FE30}"
+
+[Strings]
+ProviderName     = "CeeJay.dk"
+ManufacturerName = "CeeJay.dk"
+DeviceName       = "PS3 Eye Camera"

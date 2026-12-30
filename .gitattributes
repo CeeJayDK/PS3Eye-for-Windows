@@ -1,0 +1,4 @@
+# Its catalog (ps3eye-winusb.cat) holds a checksum of this file, so it must come out exactly as it went in.
+driver/ps3eye-winusb.inf -text
+# cmd.exe can miss a label in a file without Windows line endings.
+*.cmd text eol=crlf
