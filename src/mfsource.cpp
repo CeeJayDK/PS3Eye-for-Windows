@@ -39,7 +39,7 @@ static HMODULE g_module;
 struct Mode { int w, fps, h = w * 3 / 4; };
 static const Mode kModes[] = {  // the DirectShow filter's list (filter.cpp); the first is the default
     {640, 60}, {640, 75}, {640, 50}, {640, 40}, {640, 30}, {640, 15},
-    {320, 187}, {320, 150}, {320, 125}, {320, 100}, {320, 90}, {320, 75}, {320, 60}, {320, 30}, {640, 90}, {640, 33}, {320, 225},
+    {320, 187}, {320, 150}, {320, 125}, {320, 100}, {320, 93}, {320, 75}, {320, 60}, {320, 30}, {640, 90}, {640, 33}, {320, 225},
     {640, 120}, {640, 100}, {320, 375}, {320, 300}, {320, 250},
     {640, 60, 360}, {640, 75, 360}, {640, 50, 360}, {640, 30, 360}, {640, 90, 360}, {640, 100, 360}, {640, 120, 360},
     {640, 60, 400}, {640, 75, 400}, {640, 50, 400}, {640, 30, 400}, {640, 90, 400}, {640, 100, 400}, {640, 120, 400}};
@@ -131,7 +131,7 @@ private:
     void dropTokens();  // with lock_ held
 
     std::atomic<ULONG> refs_{1};
-    Source *src_;  // the source owns this stream and outlives it while it runs (shutdown joins the thread)
+    Source *src_;  // not counted, or the two would keep each other alive. The source ends with shutdown(), so with lock_ held and queue_ there it is there too
     IMFStreamDescriptor *sd_;
     IMFMediaEventQueue *queue_ = nullptr;
     std::recursive_mutex change_;  // one start or stop at a time, joining worker_ included; taken before lock_
@@ -201,6 +201,7 @@ public:
     }
     STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
     STDMETHODIMP_(ULONG) Release() override { ULONG r = --refs_; if (!r) delete this; return r; }
+    bool addRefUnlessLast() { ULONG r = refs_; while (r && !refs_.compare_exchange_weak(r, r + 1)); return r > 0; }  // false: it is being destroyed
 
     // IMFMediaEventGenerator
     STDMETHODIMP GetEvent(DWORD flags, IMFMediaEvent **e) override {
@@ -317,8 +318,11 @@ Stream::~Stream() {
 }
 
 STDMETHODIMP Stream::GetMediaSource(IMFMediaSource **s) {
-    { std::lock_guard<std::mutex> lk(lock_); if (!queue_) return MF_E_SHUTDOWN; }
-    return src_->QueryInterface(IID_PPV_ARGS(s));
+    if (!s) return E_POINTER;
+    std::lock_guard<std::mutex> lk(lock_);
+    if (!queue_ || !src_->addRefUnlessLast()) return MF_E_SHUTDOWN;
+    *s = static_cast<IMFMediaSourceEx *>(src_);
+    return S_OK;
 }
 
 HRESULT Stream::start(bool post) {
@@ -368,6 +372,7 @@ void Stream::stop() {
 }
 
 void Stream::shutdown() {
+    std::lock_guard<std::recursive_mutex> one(change_);  // until the queue is gone, or a start that waited would begin after stop()
     stop();
     std::lock_guard<std::mutex> lk(lock_);
     if (queue_) { queue_->Shutdown(); queue_->Release(); queue_ = nullptr; }

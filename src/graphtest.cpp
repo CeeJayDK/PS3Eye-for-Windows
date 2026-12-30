@@ -1,12 +1,16 @@
 // The registered filter in a real DirectShow graph, with a renderer that only counts:
 //   graphtest [cycles]   (default 20)
-//   graphtest FILE.ax    that build of the filter, not registered, with settings of its own (testsettings.h): rates and levels
+//   graphtest FILE.ax [exposure]   that build of the filter, not registered, with settings of its own (testsettings.h): rates and levels,
+//                                  and what an exposure time comes to; with "exposure" only that
 // For each format and two modes it streams 2 s and reports frame rate and how old frames
 // are on arrival (stream time now - sample start, the time since the frame's last USB
 // transfer). Then it starts and stops the graph `cycles` times with settings changes in
 // between, and compares memory, handles, threads and page faults before and after.
 #include <streams.h>
 #include <initguid.h>
+#include <ks.h>
+#include <ksmedia.h>
+#include <vidcap.h>
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <stdio.h>
@@ -111,7 +115,7 @@ int main(int argc, char **argv) {
     check(out->QueryInterface(IID_IAMStreamConfig, (void **)&cfg), "IAMStreamConfig");
     IMediaControl *mc;
     graph->QueryInterface(IID_IMediaControl, (void **)&mc);
-    int count, size;
+    int count, size, bad = 0;
     cfg->GetNumberOfCapabilities(&count, &size);
     printf("%d formats\n", count);
 
@@ -147,13 +151,26 @@ int main(int argc, char **argv) {
         DeleteMediaType(mt);
     };
     if (file) {  // 640@75, 320@187 and the last five 4:3 modes (120, 100, 375, 300 and 250 fps), then those of 640x360 and 640x400
-        for (int c = 0; c < count; c++)
+        for (int c = argc > 2 ? count : 0; c < count; c++)
             if (c / 3 == 1 || c / 3 == 6 || c >= count - 57) run(c, 1500, true);
+        // An exposure of 2^-7 s in sensor lines, by the mode: 320x240 has fewer and longer ones.
+        IKsTopologyInfo *nodes;
+        ICameraControl *cc;
+        check(cam->QueryInterface(__uuidof(IKsTopologyInfo), (void **)&nodes), "nodes");
+        check(nodes->CreateNodeInstance(0, __uuidof(ICameraControl), (void **)&cc), "camera control");
+        for (const auto &m : {std::pair<int, int>{0, 239}, {12, 130}, {22, 239}, {29, 239}}) {  // 640x480, 320x240, 640x360 and 640x400, all at 60
+            run(m.first * 3, 700, false);
+            long v = 0, f = 0;
+            cc->put_Exposure(-7, CameraControl_Flags_Manual), cc->get_Exposure(&v, &f);
+            const int lines = ps3eye::loadSettings(camera).exposure;
+            printf("exposure 2^-7 s: %d lines, read back as %ld%s\n", lines, v, lines == m.second && v == -7 ? "" : " FAIL"), bad += lines != m.second || v != -7;
+        }
+        cc->Release(), nodes->Release();
     }
     if (other != GUID_NULL || file) {
         for (int c = 0; !file && c < count && c < 3; c++) run(c, 2000, true);
         mc->Release(); cfg->Release(); out->Release(); graph->Release(); cam->Release();
-        return 0;
+        return bad;
     }
     // Modes: index 0 is 640@60; 3 formats per mode. 640@75 is mode 1, 320@187 is mode 6.
     if (cycles > 0)

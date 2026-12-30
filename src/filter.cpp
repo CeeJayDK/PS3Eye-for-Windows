@@ -23,7 +23,7 @@ static const CLSID *const kCameras[ps3eye::kListed] = {&CLSID_PS3EyeCamera, &CLS
 struct Mode { int w, fps, h = w * 3 / 4; };
 static const Mode kModes[] = {  // first one is the default
     {640, 60}, {640, 75}, {640, 50}, {640, 40}, {640, 30}, {640, 15},
-    {320, 187}, {320, 150}, {320, 125}, {320, 100}, {320, 90}, {320, 75}, {320, 60}, {320, 30}, {640, 90}, {640, 33}, {320, 225},
+    {320, 187}, {320, 150}, {320, 125}, {320, 100}, {320, 93}, {320, 75}, {320, 60}, {320, 30}, {640, 90}, {640, 33}, {320, 225},
     {640, 120}, {640, 100}, {320, 375}, {320, 300}, {320, 250},
     // 16:9, the middle of the same picture: the sensor is no faster with fewer rows, but it is ready 60 of its 510 rows earlier.
     {640, 60, 360}, {640, 75, 360}, {640, 50, 360}, {640, 30, 360}, {640, 90, 360}, {640, 100, 360}, {640, 120, 360},
@@ -62,7 +62,9 @@ struct Shared {
     ps3eye::Camera cam;
     ps3eye::Processor proc;
     std::atomic<bool> streaming{false};
-    std::atomic<int> fps{60};  // current or last mode, for the exposure-time conversion
+    std::atomic<int> width{640}, fps{60};  // current or last mode, for the exposure-time conversion
+    int lines() const { return width == 320 ? 278 : 510; }  // a frame's, in sensor lines
+    double linesPerSecond() const { return lines() * ps3eye::Camera::exactRate(width, fps); }
     // Whose settings these are: the camera opened last, or the one this entry is for.
     std::wstring camera() {
         std::lock_guard<std::mutex> lk(whoLock);
@@ -181,7 +183,7 @@ public:
         loadSettings();
         tasks_.begin(&sh_.cam, sh_.proc, sh_.camera(), w_, fps_);
         if (!sh_.cam.start(w_, fps_)) { sh_.cam.close(); return false; }
-        sh_.fps = sh_.cam.fps();
+        sh_.width = w_, sh_.fps = sh_.cam.fps();
         frameTime_ = 10000000 / sh_.fps;
         setLight(ps3eye::loadSettings(sh_.camera()));  // the rate may be another than asked for
         sh_.streaming = true;
@@ -373,7 +375,7 @@ public:
     STDMETHODIMP get_Exposure(long *v, long *f) override {
         if (!v || !f) return E_POINTER;
         ps3eye::Settings s = ps3eye::loadSettings(sh_.camera());
-        *v = lround(log2((std::max)(s.exposure, 1) / 510.0 / sh_.fps));
+        *v = lround(log2((std::min)((std::max)(s.exposure, 1), sh_.lines() - 2) / sh_.linesPerSecond()));
         *f = s.autoExposure ? CameraControl_Flags_Auto : CameraControl_Flags_Manual;
         return S_OK;
     }
@@ -385,7 +387,7 @@ public:
             if (s.autoExposure && sh_.streaming) s.gain = sh_.cam.live().gain, s.lift = (int)lround(sh_.cam.live().lift * 100);  // keep the gain automatic found
             v = (std::min)((std::max)(v, minExp()), maxExp());
             s.autoExposure = 0;
-            s.exposure = (std::min)((std::max)((int)lround(exp2(v) * sh_.fps * 510), 1), 508);
+            s.exposure = (std::min)((std::max)((int)lround(exp2(v) * sh_.linesPerSecond()), 1), sh_.lines() - 2);
         }
         ps3eye::saveSettings(s, sh_.camera());
         return S_OK;
@@ -417,8 +419,8 @@ public:
     NI_RANGE(WhiteBalanceComponent)
 
 private:
-    long minExp() { return (long)ceil(log2(1.0 / sh_.fps / 255)); }
-    long maxExp() { return (long)floor(log2(1.0 / sh_.fps)); }
+    long minExp() { return (long)ceil(log2(2 / sh_.linesPerSecond())); }
+    long maxExp() { return (long)floor(log2(sh_.lines() / sh_.linesPerSecond())); }
     static const ps3eye::Field *field(int ps3eye::Settings::*p) {
         for (int i = 0; i < ps3eye::kNumFields; i++)
             if (ps3eye::kFields[i].p == p) return &ps3eye::kFields[i];

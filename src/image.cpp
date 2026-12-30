@@ -71,7 +71,7 @@ void Processor::configure(int w, int h) {
     clean_.clear(), clean_.shrink_to_fit();
     lightPeriod_ = 0;  // restarts the band estimate
     both_.clear(), both_.shrink_to_fit();
-    for (Seen &v : seen_) v.light.clear(), v.light.shrink_to_fit(), v.is = 0;
+    for (Seen &v : seen_) v.light.clear(), v.light.shrink_to_fit(), v.is = 0, v.whole = false;
     std::lock_guard<std::mutex> lk(lock_);
     fresh_ = true;
 }
@@ -498,7 +498,7 @@ void Processor::beginMerge(uint64_t id) {
     Seen &other = seen_[!k];
     if (both_.size() != n) {
         both_.assign(n, 0);
-        for (Seen &v : seen_) v.light.assign(n, 0), v.is = 0;
+        for (Seen &v : seen_) v.light.assign(n, 0), v.is = 0, v.whole = false;
         for (int i = 0; i < kLevels; i++) quiet_[i] = 12 + i / 2.0f;
         memset(black_, 0, sizeof black_);
     }
@@ -507,12 +507,13 @@ void Processor::beginMerge(uint64_t id) {
     light_ = (std::min)((std::max)(light_, 0.1f), 100.0f);
     // Light is counted in what the picture is to have. When that changes, the other frame's is still in the old measure: one picture
     // came out darker or brighter whenever the exposure moved (30 December: 5 codes for a step of 12 %, after another mode was picked).
-    if (const float by = asked_ / other.asked; other.is > 0 && asked_ > 0 && other.asked > 0 && by != 1) {
-        for (int16_t &v : other.light) v = (int16_t)(std::min)((std::max)(v * by, -(float)kMostLight), (float)kMostLight);
-        other.fade = (int16_t)(std::min)(other.fade * by, 32000.0f), other.full = (int16_t)(std::min)(other.full * by, 32000.0f), other.asked = asked_;
+    // This one's too, whose rows are overwritten as they arrive: if the rest gets lost, the lower ones stay.
+    for (Seen *s : {&other, &now}) if (const float by = asked_ / s->asked; s->is > 0 && asked_ > 0 && s->asked > 0 && by != 1) {
+        for (int16_t &v : s->light) v = (int16_t)(std::min)((std::max)(v * by, -(float)kMostLight), (float)kMostLight);
+        s->fade = (int16_t)(std::min)(s->fade * by, 32000.0f), s->full = (int16_t)(std::min)(s->full * by, 32000.0f), s->asked = asked_;
     }
     now.asked = asked_;
-    pairs_ = other.is > 0 && (!id || !other.id || (id > other.id && id - other.id < 30));
+    pairs_ = other.whole && other.is > 0 && (!id || !other.id || (id > other.id && id - other.id < 30));
     begun_ |= pairs_;
     now.rows = (std::max)(wantExposure_, 1);
     if (k && other.rows && (emptiedFor_[0] != now.rows || emptiedFor_[1] != other.rows || emptiedOwn_ != own_)) {
@@ -1642,6 +1643,7 @@ bool Processor::rows(const uint8_t *bayer, int ready) {
     if (turn_) {
         ready &= ~1;
         if (ready > merged_) merge(bayer, merged_, ready), merged_ = ready;
+        if (merged_ == h) seen_[turn_ == Camera::kShort].whole = true;
         if (merged_ == h && turn_ == Camera::kShort && cellsSeen_) {
             int i = 71;
             for (int n = 0; i > 0 && (n += above_[i]) * 2000 <= cellsSeen_;) i--;  // a small lamp may burn out

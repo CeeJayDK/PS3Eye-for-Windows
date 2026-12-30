@@ -48,6 +48,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW WelcomeText
 !define MUI_FINISHPAGE_TEXT "${NAME} is installed.$\r$\n$\r$\nFirst install, or the camera or microphone doesn't work? Unplug the camera and plug it in again, or restart Windows.$\r$\n$\r$\nClose and reopen programs that use the camera."
 !define MUI_FINISHPAGE_TEXT_LARGE
+!define MUI_FINISHPAGE_REBOOTLATER_DEFAULT
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "Open ${NAME} settings"
 !define MUI_FINISHPAGE_RUN_FUNCTION RunApp
@@ -166,6 +167,12 @@ FunctionEnd
 !insertmacro Dark ""
 !insertmacro Dark "un."
 Function DarkFinish  ; its texts have their colours already
+  StrCpy $R1 $mui.FinishPage.RebootLater
+  ${If} $R1 <> 0  ; a restart is asked for: never one by just pressing Enter
+    ${NSD_SetFocus} $R1
+    SendMessage $mui.FinishPage.RebootNow ${BM_SETCHECK} ${BST_UNCHECKED} 0
+    SendMessage $R1 ${BM_SETCHECK} ${BST_CHECKED} 0
+  ${EndIf}
   ${If} ${IsHighContrastModeActive}
     Return
   ${EndIf}

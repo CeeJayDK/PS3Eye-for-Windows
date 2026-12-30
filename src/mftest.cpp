@@ -14,9 +14,44 @@
 #include <algorithm>
 #include <functional>
 #include <thread>
+#include <atomic>
 #include "testsettings.h"
 
 DEFINE_GUID(CLSID_PS3EyeMediaSource, 0x6e2a4c63, 0x7f3b, 0x4e0b, 0x9b, 0x52, 0x3d, 0x0c, 0x2e, 0x5a, 0x9e, 0x01);
+
+// A frame of the right size, and its brightness; anything else is no frame, and nothing of it is read.
+static bool look(IMFSample *s, int W, int H, bool nv12, double *luma, const char *save) {
+    IMFMediaBuffer *b;
+    if (FAILED(s->ConvertToContiguousBuffer(&b))) return false;
+    BYTE *p;
+    DWORD len;
+    bool ok = SUCCEEDED(b->Lock(&p, nullptr, &len));
+    if (ok) {
+        if ((ok = len == (DWORD)(nv12 ? W * H * 3 / 2 : W * H * 2))) {
+            double sum = 0;
+            for (int i = 0; i < W * H; i += 97) sum += nv12 ? p[i] : p[2 * i];
+            *luma = sum / ((W * H + 96) / 97);
+            if (FILE *f = nullptr; save && !fopen_s(&f, save, "wb")) { for (int i = 0; i < W * H; i++) fputc(nv12 ? p[i] : p[2 * i], f); fclose(f); }
+        }
+        b->Unlock();
+    }
+    b->Release();
+    return ok;
+}
+
+static bool lookWorks() {  // a whole frame passes, a cut one doesn't
+    bool ok = true;
+    for (const DWORD len : {640 * 480 * 3 / 2, 640 * 240}) {
+        IMFSample *s;
+        IMFMediaBuffer *b;
+        double luma;
+        if (FAILED(MFCreateSample(&s)) || FAILED(MFCreateMemoryBuffer(len, &b))) return false;
+        b->SetCurrentLength(len), s->AddBuffer(b), b->Release();
+        ok &= look(s, 640, 480, true, &luma, nullptr) == (len == 640 * 480 * 3 / 2);
+        s->Release();
+    }
+    return ok;
+}
 
 static int run(const std::function<HRESULT(IMFMediaSource **)> &make, int W, int H, int F, bool nv12, double secs, const char *save) {
     IMFMediaSource *src = nullptr;
@@ -46,7 +81,8 @@ static int run(const std::function<HRESULT(IMFMediaSource **)> &make, int W, int
     std::vector<double> iv, delay;
     double luma = 0;
     LONGLONG last = 0;
-    int n = 0, gaps = 0, wrongSize = 0;
+    int n = 0, gaps = 0, wrong = 0;
+    bool failed = false;
     const LONGLONG t0 = MFGetSystemTime();
     while (MFGetSystemTime() - t0 < secs * 1e7) {
         DWORD flags = 0, stream;
@@ -54,26 +90,10 @@ static int run(const std::function<HRESULT(IMFMediaSource **)> &make, int W, int
         IMFSample *s = nullptr;
         hr = rd->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &stream, &flags, &ts, &s);
         const LONGLONG now = MFGetSystemTime();
-        if (FAILED(hr)) { printf("ReadSample 0x%08lX\n", hr); break; }
+        if (FAILED(hr)) { printf("ReadSample 0x%08lX\n", hr); failed = true; break; }
         if (flags & MF_SOURCE_READERF_STREAMTICK) gaps++;
         if (!s) continue;
-        IMFMediaBuffer *b;
-        if (SUCCEEDED(s->ConvertToContiguousBuffer(&b))) {
-            BYTE *p;
-            DWORD len;
-            if (SUCCEEDED(b->Lock(&p, nullptr, &len))) {
-                if (len != (DWORD)(nv12 ? W * H * 3 / 2 : W * H * 2)) wrongSize++;
-                double sum = 0;
-                for (int i = 0; i < W * H; i += 97) sum += nv12 ? p[i] : p[2 * i];
-                luma = sum / ((W * H + 96) / 97);
-                if (save && n == 30) {
-                    FILE *f = fopen(save, "wb");
-                    if (f) { for (int i = 0; i < W * H; i++) fputc(nv12 ? p[i] : p[2 * i], f); fclose(f); }
-                }
-                b->Unlock();
-            }
-            b->Release();
-        }
+        if (!look(s, W, H, nv12, &luma, n == 30 ? save : nullptr)) { wrong++, s->Release(); continue; }
         if (n > 0) iv.push_back((ts - last) / 1e4);
         if (n >= 10) delay.push_back((now - ts) / 1e4);
         last = ts;
@@ -86,21 +106,23 @@ static int run(const std::function<HRESULT(IMFMediaSource **)> &make, int W, int
     std::sort(iv.begin(), iv.end());
     std::sort(delay.begin(), delay.end());
     printf("  %d frames in %.1f s = %.2f fps; interval %.2f-%.2f ms (median %.2f); frame end to app %.2f ms median, %.2f max; "
-           "skipped %d; luma %.0f; wrong sizes %d, stream gaps %d\n", n, el, n / el, iv.empty() ? 0 : iv.front(), iv.empty() ? 0 : iv.back(),
-           iv.empty() ? 0 : iv[iv.size() / 2], delay.empty() ? 0 : delay[delay.size() / 2], delay.empty() ? 0 : delay.back(), skipped, luma, wrongSize, gaps);
+           "skipped %d; luma %.0f; wrong frames %d, stream gaps %d\n", n, el, n / el, iv.empty() ? 0 : iv.front(), iv.empty() ? 0 : iv.back(),
+           iv.empty() ? 0 : iv[iv.size() / 2], delay.empty() ? 0 : delay[delay.size() / 2], delay.empty() ? 0 : delay.back(), skipped, luma, wrong, gaps);
     rd->Release();
     src->Shutdown();
     src->Release();
-    return n > 0 ? 0 : 1;
+    return n > 0 && !wrong && !failed ? 0 : 1;
 }
 
 static int highOf(const char *size) { const char *x = strchr(size, 'x'); return x ? atoi(x + 1) : atoi(size) * 3 / 4; }  // "640" or "640x360"
 
 int main(int argc, char **argv) {
     if (argc < 2) { printf("usage: mftest DLL|camera [WIDTH FPS nv12|yuy2 SECONDS [OUT.y]]...\n"); return 2; }
+    setvbuf(stdout, nullptr, _IONBF, 0);
     testSettings();
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
+    if (!lookWorks()) { printf("the check of the frames itself fails\n"); return 1; }
     if (!strcmp(argv[1], "camera")) {  // as apps do: Windows' camera list (through Frame Server), the PS3 Eye by name
         IMFAttributes *a;
         MFCreateAttributes(&a, 1);
@@ -157,6 +179,36 @@ int main(int argc, char **argv) {
         for (auto &t : all) t.join();
         printf("started and stopped by four at once: still here\n");
         s->Stop(), s->Shutdown(), pd->Release(), s->Release();
+        // Shut down while others start the stream they still hold and ask for its source: nothing may run or start afterwards.
+        int late = 0;
+        for (int i = 0; i < 12; i++) {
+            PROPVARIANT now, v;
+            PropVariantInit(&now);
+            IMFMediaEvent *e = nullptr;
+            IMFMediaStream2 *st = nullptr;
+            if (FAILED(cf->CreateInstance(nullptr, IID_PPV_ARGS(&s))) || FAILED(s->CreatePresentationDescriptor(&pd))) return 1;
+            pd->SelectStream(0);
+            if (FAILED(s->Start(pd, nullptr, &now)) || FAILED(s->GetEvent(0, &e)) || FAILED(e->GetValue(&v)) || FAILED(v.punkVal->QueryInterface(IID_PPV_ARGS(&st)))) return 1;  // MENewStream
+            PropVariantClear(&v), e->Release();
+            all.clear();
+            std::atomic<bool> closing{false}, over{false};
+            all.emplace_back([&] { while (!over && !(st->SetStreamState(MF_STREAM_STATE_RUNNING) == S_OK && closing)) Sleep(1); });  // no more after that: another would stop it again
+            for (int t = 0; t < 3; t++) all.emplace_back([&] {
+                for (IMFMediaSource *of; !over; Sleep(0)) if (SUCCEEDED(st->GetMediaSource(&of))) of->Release();
+            });
+            Sleep(i * 40);
+            closing = true;
+            s->Shutdown(), pd->Release(), s->Release();
+            Sleep(20);
+            over = true;
+            for (auto &t : all) t.join();
+            MF_STREAM_STATE is = MF_STREAM_STATE_RUNNING;
+            IMFMediaSource *of;
+            st->GetStreamState(&is);
+            late += is != MF_STREAM_STATE_STOPPED || st->SetStreamState(MF_STREAM_STATE_RUNNING) != MF_E_SHUTDOWN || st->GetMediaSource(&of) != MF_E_SHUTDOWN;
+            st->Release();
+        }
+        printf("shut down while being started: %d of 12 still ran or could start\n", late), bad += late;
     }
     for (int i = 2; i + 3 < argc; i += 4) {
         const char *save = i + 4 < argc && strstr(argv[i + 4], ".y") ? argv[i + 4] : nullptr;

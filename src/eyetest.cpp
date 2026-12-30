@@ -869,7 +869,7 @@ static void selfTest() {
     {  // the fast rates
         using ps3eye::Camera;
         CHECK(Camera::rateFor(640, 120) == 120 && Camera::rateFor(640, 110) == 100 && Camera::rateFor(320, 375) == 375 && Camera::rateFor(320, 260) == 250);
-        CHECK(fabs(Camera::exactRate(640, 120) - 120) < 0.1 && fabs(Camera::exactRate(640, 100) - 100) < 0.1 && fabs(Camera::exactRate(320, 375) - 375) < 0.1);
+        for (int w : {640, 320}) for (int f : Camera::rates(w)) CHECK(fabs(Camera::exactRate(w, f) - f) < 1);  // what a mode is called is what it does
     }
     {  // dark offsets in integer arithmetic match the double-precision formula within 1/16 of a code
         ps3eye::DarkMaps m;
@@ -1240,7 +1240,30 @@ static void selfTest() {
         }
         printf("two exposures while automatic exposure moves: the first picture at %.1f and %.1f, the later ones %.1f and %.1f\n", seen[41], seen[60], seen[50], seen[70]);
         CHECK(seen[50] > 60 && fabs(seen[41] - seen[50]) < 1.5 && fabs(seen[60] - seen[70]) < 1.5);
-        CHECK(Camera::exactRate(640, 40) == 40 && ps3eye::darkRate(640, 40) == 50 && ps3eye::darkRate(320, 40) == 40);
+        // A frame of which only the upper half arrived. The first one is no partner for the next; a later one is, its lower half being the
+        // frame before it, also when the exposure moved in between.
+        ps3eye::Processor q;
+        q.configure(W, H), q.set(s);
+        auto feed = [&](uint64_t id, int rows, float asked) {
+            const bool brief = !(id & 1);
+            const int lines = brief ? 64 : 508;
+            for (int i = 0; i < W * H; i++) bay[i] = Camera::encoded((int)(ps3eye::Processor::blackIn + 0.4 * 15360 * lines / 508));
+            q.setLift(508 / asked), q.setExposure(lines, brief ? Camera::kShort : Camera::kLong, lines / asked, 1, 1, 1, asked);
+            q.begin(ps3eye::Format::RGB24, out.data(), false, id), q.rows(bay.data(), rows);
+            double mean[2] = {};
+            for (int x = 40; x < 440; x++) mean[0] += out[(100 * W + x) * 3 + 1] / 400.0, mean[1] += out[(400 * W + x) * 3 + 1] / 400.0;
+            return mean[1] - mean[0];  // lower less upper half
+        };
+        feed(1, H / 2, 400), feed(2, H, 400);
+        const bool alone = q.half();
+        feed(3, H, 400);
+        const bool both = !q.half();
+        for (int n = 4; n < 41; n++) feed(n, H, 400);
+        feed(41, H / 2, 300);
+        const double step = feed(42, H, 300);
+        printf("two exposures, half a frame lost: at the start %s, then %s; later the halves differ by %.1f\n", alone ? "not shown" : "SHOWN", both ? "shown" : "NOT SHOWN", step);
+        CHECK(alone && both && fabs(step) < 1.5);
+        CHECK(Camera::exactRate(640, 40) == 40 && ps3eye::darkRate(640, 40) == 50 && ps3eye::darkRate(320, 40) == 40 && Camera::rateFor(320, 90) == 93 && ps3eye::darkRate(320, 93) == 90 && Camera::rateFor(320, 137) == 140);
         CHECK(ps3eye::darkFits(1168) && !ps3eye::darkFits(560) && !ps3eye::darkFits(880));  // 8.7 and 13.8: what two damaged ones had
     }
     for (int fps : {60, 90, 120}) {  // Two exposures in turn under a lamp that pulses by 25 % at 100 Hz, wall and lamp shade of 0.3 and 2 times white:

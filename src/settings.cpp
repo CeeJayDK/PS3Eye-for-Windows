@@ -180,7 +180,7 @@ static const uint32_t kDarkMagic = 0x4B445350;  // "PSDK"
 static const wchar_t kDarkName[] = L"\\dark5-", kBiasName[] = L"\\bias5-";
 
 // The fast modes got another reference current on 26 December (kFastCurrent), and with it another pattern: "b".
-int darkRate(int w, int fps) { return w == 640 && fps == 40 ? 50 : fps; }
+int darkRate(int w, int fps) { return w == 640 && fps == 40 ? 50 : w == 320 && fps == 93 ? 90 : fps; }  // 93 was called 90 until 30 December
 static std::wstring darkName(const std::wstring &camera, int w, int fps, bool bias) {
     fps = darkRate(w, fps);
     return (bias ? kBiasName : kDarkName) + camera + L"-" + std::to_wstring(w) + L"-" + std::to_wstring(fps) + (fps >= (w == 640 ? 90 : 225) ? L"b.bin" : L".bin");

@@ -216,7 +216,7 @@ private:
     int turn_ = 0;                     // Camera::Turn
     float light_ = 1, own_ = 1, times_[3] = {1, 1, 1}, asked_ = 0;  // Camera::Live's light, own, green, red and blue times, and asked(); 0: unknown
     int merged_ = 0;                   // rows done
-    struct Seen { std::vector<int16_t> light; uint64_t id = 0; float is = 0, counts = 1, asked = 0; int16_t fade = 0, full = 0; int rows = 0; } seen_[2];  // the last long frame and the last short one; is: Live::light, 0: none; counts: 1 / its noise squared
+    struct Seen { std::vector<int16_t> light; uint64_t id = 0; float is = 0, counts = 1, asked = 0; int16_t fade = 0, full = 0; int rows = 0; bool whole = false; } seen_[2];  // the last long frame and the last short one; whole: every row has been there; is: Live::light, 0: none; counts: 1 / its noise squared
     bool pairs_ = false;               // the other one is there
     bool begun_ = false;               // it was, since the mode began
     float keptTop_ = 1;                // what toneTop_ starts from
