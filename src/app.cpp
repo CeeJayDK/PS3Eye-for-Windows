@@ -39,7 +39,7 @@ using namespace ps3eye;
 namespace {
 
 enum {
-    ID_SOUND_GRAPH = 1999, ID_PREVIEW_ON, ID_PICK, ID_FULL, ID_COPY, ID_STATUS, ID_MIC_VOL, ID_MIC_LESS, ID_MIC_MORE, ID_MIC_SOUND, ID_ABOUT, ID_MIC_LABEL, ID_INFO, ID_METERS, ID_MODE, ID_HIST, ID_HIST_TEXT, ID_DARK, ID_DARK_TEXT, ID_PIXELS, ID_MIC_EFFECT, ID_TEST_REC, ID_TEST_PLAY, ID_TEST_TEXT, ID_TEST_REMOVED, ID_GRAPH_SHOW, ID_GRAPH_LAST = ID_GRAPH_SHOW + SoundGraph::kLanes - 1, ID_CAMERA, ID_NOISE, ID_SLEEP, ID_SLEEP_TEXT, ID_MIC_FIX, ID_RENAME,
+    ID_SOUND_GRAPH = 1999, ID_PREVIEW_ON, ID_PICK, ID_FULL, ID_COPY, ID_STATUS, ID_MIC_VOL, ID_MIC_LESS, ID_MIC_MORE, ID_MIC_SOUND, ID_ABOUT, ID_MIC_LABEL, ID_INFO, ID_METERS, ID_MODE, ID_HIST, ID_HIST_TEXT, ID_DARK, ID_DARK_TEXT, ID_PIXELS, ID_MIC_EFFECT, ID_TEST_REC, ID_TEST_PLAY, ID_TEST_TEXT, ID_TEST_REMOVED, ID_GRAPH_SHOW, ID_GRAPH_LAST = ID_GRAPH_SHOW + SoundGraph::kLanes - 1, ID_CAMERA, ID_NOISE, ID_SLEEP, ID_SLEEP_TEXT, ID_MIC_FIX, ID_RENAME, ID_SHARPENING,
     WM_APP_FRAME = WM_APP + 1, WM_APP_DARK, WM_APP_SLEEP, WM_APP_MIC, WM_APP_WHO, TIMER_MIC = 1, TIMER_CAMERAS,
 };
 const wchar_t kTitle[] = L"PS3 Eye Camera";
@@ -52,13 +52,14 @@ std::wstring g_shownIs;  // cameraOn the shown port: a camera that moves to anot
 void renameShown();
 std::wstring shownCamera() { std::lock_guard<std::mutex> lk(g_camLock); return g_camId; }
 std::atomic<uint32_t> g_want{640 | 60 << 16};  // the preview's own mode from the mode menu: width | fps << 16
-std::atomic<bool> g_wide{false};  // it shows the middle 360 rows of 480, as the driver's 640 x 360 does (Processor::showRows)
+std::atomic<int> g_cut{0};  // rows it leaves out at the top and at the bottom: 60 of 480 for 640 x 360, 40 for 640 x 400, as the driver's do (Processor::showRows)
 // kShowRest: the dark frames less the bias frames. The Vary views: how much each pixel changes from frame to frame. From kShowBias on the
 // camera takes bias frames.
-enum { kShowPicture, kShowDark, kShowVary, kShowBias, kShowRest, kShowBiasVary, kShowBiasNow };
+enum { kShowPicture, kShowDark, kShowFlat, kShowVary, kShowBias, kShowRest, kShowBiasVary, kShowBiasNow };
 std::atomic<bool> g_histogram{true};  // a tab that shows it is open
 std::atomic<bool> g_inputScope{false};  // it is of the picture before the Picture tab's adjustments
 std::atomic<int> g_show{kShowPicture};  // the picture, or the camera's noise pattern
+std::atomic<bool> g_sharpening{false};   // of the picture only what LumaSharpen adds
 Panel g_panel(true);
 std::atomic<bool> g_quit{false}, g_previewOn{true};
 HANDLE g_video;  // the thread that has the camera
@@ -219,7 +220,7 @@ void showDark() {
     if (here && g_fixBusy) swprintf_s(t, L"%s: its microphone is being repaired", name.c_str());
     else if (here && g_darkKind == kTakeBias) swprintf_s(t, L"%s: learning its stripes and specks by itself, %d %%. The lens can stay open; it takes up to three minutes, once.", name.c_str(), g_darkAt.percent);
     else if (here && !g_darkAt.modes) swprintf_s(t, L"%s: starting...", name.c_str());
-    else if (here && px) swprintf_s(t, L"%s: measuring its pixels, %d %%. Leave it on the screen, and keep the screen on.", name.c_str(), g_darkAt.percent);
+    else if (here && px) swprintf_s(t, L"%s: capturing flat frames, %d %%. Leave it on the screen, and keep the screen on.", name.c_str(), g_darkAt.percent);
     else if (here) swprintf_s(t, L"%s: %d %%, mode %d of %d (%d \u00d7 %d at %d fps). Settings are locked until it is done.", name.c_str(), g_darkAt.percent,
                               g_darkAt.mode, g_darkAt.modes, g_darkAt.width, g_darkAt.width * 3 / 4, g_darkAt.fps);
     else if (bad) swprintf_s(t, L"%s: %s", name.c_str(), why);
@@ -228,7 +229,7 @@ void showDark() {
     else swprintf_s(t, L"%s: none captured yet; the pattern that every PS3 Eye has is taken away where it is known", name.c_str());
     if (!busy.empty() && !here && !g_fixBusy) swprintf_s(more, L"\n%s: capturing, %d %%", cameraName(busy).c_str(), g_darkAt.percent);
     else if (busy.empty() && g_darkKind != kTakeBias && !g_darkLast.empty() && g_darkLast != shown) swprintf_s(more, L"\n%s: %s", cameraName(g_darkLast).c_str(), why);
-    if (!here && !bad && !*more) wcscat_s(t, hasPixels(camera) ? L"\nIts pixels are calibrated for dim light" : L"\nNot calibrated for dim light");
+    if (!here && !bad && !*more) wcscat_s(t, hasPixels(camera) ? L"\nIts flat frames are saved" : L"\nNo flat frames captured yet");
     wcscat_s(t, more);
     SetWindowTextW(g_darkText, t);
     SetWindowTextW(g_dark, here && !g_fixBusy ? L"Stop" : L"Capture dark frames...");
@@ -386,6 +387,16 @@ void videoLoop() {
         if (of != darkOf && (darkOf = of, !loadDark(camera, w, fps, dark))) dark = DarkMaps();
         return !dark.fixed.empty() && !dark.bias;
     };
+    std::vector<int8_t> flats, flatsBy;
+    std::wstring flatsOf;
+    auto loadFlatsOf = [&](int w) {  // false: none saved
+        const std::wstring camera = cameraOn(shown), of = camera + L"/" + std::to_wstring(w) + L"/" + std::to_wstring(GetTickCount64() / 2000);  // now and then again: new ones may have been captured
+        if (of != flatsOf) {
+            flatsOf = of, flatsBy.clear();
+            if (loadPixels(camera, flats)) spreadPixels(flats, w, flatsBy);
+        }
+        return !flatsBy.empty();
+    };
     // The settings for the camera: for bias frames one row, no amplifying of single colours, no dark frames taken away.
     auto camSettings = [&] {
         Settings v = s;
@@ -394,6 +405,10 @@ void videoLoop() {
     };
     // With the rows that see no light: only for the views of the bias frames alone, the dark frames don't have those rows.
     auto wantsWhole = [&] { return (g_want & 0xFFFF) == 640 && (showing == kShowBias || showing == kShowBiasVary || showing == kShowBiasNow); };
+    auto sharpening = [&] { return g_sharpening && g_pickRounds <= 0; };  // picking a white spot needs the picture's colours
+    auto sharpeningText = [&]() -> std::wstring {
+        return s.sharpen && s.adjust ? L"Only what LumaSharpen adds, 4 times as strong: grey is no change. Other apps get the normal picture." : L"LumaSharpen is off, so this is the normal picture.";
+    };
     auto newSettings = [&] {
         camera = cameraOn(shown);  // recognising it also changes the registry, and so comes by here
         s = loadSettings(camera);
@@ -429,7 +444,7 @@ void videoLoop() {
                 std::lock_guard<std::mutex> lk(g_pic.lock);
                 g_pic.w = g_pic.h = g_pic.fps = 0, g_pic.haveLive = false;
             }
-            setStatus(g_fixBusy ? L"Repairing the microphone of " + cameraName(shown) + L"..." : g_darkKind == kTakePixels ? L"Measuring the pixels of " + cameraName(shown) + L": leave it on the white screen."
+            setStatus(g_fixBusy ? L"Repairing the microphone of " + cameraName(shown) + L"..." : g_darkKind == kTakePixels ? L"Capturing the flat frames of " + cameraName(shown) + L": leave it on the white screen."
                                  : g_darkKind == kTakeBias ? L"Learning the noise pattern of " + cameraName(shown) + L", once. The picture is back in a minute and a half, or with Stop on the Processing tab."
                                  : L"Capturing dark frames of " + cameraName(shown) + L": keep its lens covered. You can pick another camera meanwhile.");
             PostMessageW(g_main, WM_APP_FRAME, 0, 0);
@@ -489,13 +504,13 @@ void videoLoop() {
             }
             if (cam.whole != wantsWhole()) continue;  // of the size before
             if (showing < kShowBias) tasks.frame(f, w, h, fps, &cam);  // automatic exposure and white balance
-            if (showing == kShowPicture) setStatus(L"Showing the camera. Other apps can't use it while this preview runs.");
+            if (showing == kShowPicture) setStatus(sharpening() ? sharpeningText() : L"Showing the camera. Other apps can't use it while this preview runs.");
         } else if (shared && reader.read(raw, w, h, fps, app, live, 200)) {
             lastShared = GetTickCount64(), id = reader.id();
             if (live.green > 0) lv = &live;  // the streaming app's values
             showing = g_show < kShowBias ? g_show.load() : kShowPicture;
             if (g_show >= kShowBias) setStatus(L"Bias frames need the camera to themselves: close " + app + L" first");
-            else if (showing == kShowPicture) setStatus(L"Showing the picture " + app + L" gets from the camera");
+            else if (showing == kShowPicture) setStatus(sharpening() ? sharpeningText() : L"Showing the picture " + app + L" gets from the camera");
         } else {
             if (GetTickCount64() - lastShared > 1500 && !listDevices().empty() && GetTickCount64() < nextTry)
                 setStatus(L"The camera is in use by an app that doesn't share its picture");
@@ -507,7 +522,7 @@ void videoLoop() {
             if (const bool stuck = cam.soundStuck(); g_micStuck.exchange(stuck) != stuck) PostMessageW(g_main, WM_APP_MIC, 0, 0);
         }
         proc.setLight(AutoControl::bandPeriod(s, w, fps), w == 320 ? 278 : 510, fps);  // per frame: the source's mode may change
-        proc.setLift(live.total()), proc.setExposure(live.lines, live.turn, live.light, live.own, live.redTimes, live.blueTimes);
+        proc.setLift(live.total()), proc.setExposure(live.lines, live.turn, live.light, live.own, live.redTimes, live.blueTimes, live.asked());
         if (plain != (g_pickRounds > 0)) plain = !plain, look();
         bgr.resize((size_t)w * h * 3);
         wchar_t words[240];
@@ -534,6 +549,18 @@ void videoLoop() {
                 darkOffsetsFor(dark, live.gain | 128ull << 8 | 128ull << 16 | 128ull << 24 | (uint64_t)live.exposure << 32, off.data());
                 const double strength = drawPattern(off, w, h, 1 / 64.0, bgr, amp);
                 swprintf_s(words, L"The saved dark frames at the gain now (%.1fx): this pattern of %.2f codes is taken away. Shown %.0f times stronger.", gainOf(live.gain), strength, amp);
+                setStatus(words);
+            }
+        } else if (showing == kShowFlat) {
+            if (!loadFlatsOf(w)) {
+                bgr.assign((size_t)w * h * 3, 128);
+                setStatus(L"No flat frames saved for this camera yet");
+            } else {
+                const int level = 4;  // of kPixelLight, after none: where the pattern is about at its strongest
+                rest.resize((size_t)w * h);
+                for (size_t i = 0; i < rest.size(); i++) rest[i] = flatsBy[i * (kPixelLevels + 1) + level] / 32.0f;
+                const double strength = drawPattern(rest, w, h, 1, bgr, amp);
+                swprintf_s(words, L"The saved flat frames: this pattern of %.2f codes is taken away in dim light. Shown %.0f times stronger.", strength, amp);
                 setStatus(words);
             }
         } else if (showing >= kShowBias) {
@@ -572,7 +599,8 @@ void videoLoop() {
                 swprintf_s(words, L"Bias frames at gain %.1fx, mean of %d: pattern %.2f codes, noise of one frame %.2f. Shown %.0f times stronger.", gainOf(biasGain), bias.n, strength, bias.noise(), amp);
             }
             setStatus(words);
-        } else proc.begin(Format::RGB24, bgr.data(), false, id), proc.rows(raw.data(), h);
+        } else proc.onlySharpening = sharpening(), proc.begin(Format::RGB24, bgr.data(), false, id), proc.rows(raw.data(), h);
+        if (!showing && proc.half()) continue;
         Scope sc;
         int blown = 0;
         const bool counted = g_histogram, input = g_inputScope && !showing;
@@ -592,7 +620,7 @@ void videoLoop() {
         if (g_pickRounds > 0 && ++settle >= 8) settle = 0, neutralStep(bgr, w, h, lv, camera);  // a few frames per round
         {
             // Only what is shown is cut: automatic exposure, the histogram and the pattern views go by the whole picture.
-            const int cut = g_wide && cam.isOpen() && h == 480 && showing == kShowPicture ? 60 : 0;
+            const int cut = cam.isOpen() && h == 480 && showing == kShowPicture ? g_cut.load() : 0;
             std::lock_guard<std::mutex> lk(g_pic.lock);
             g_pic.bgrx.resize((size_t)w * (h - 2 * cut));
             const uint8_t *p = bgr.data() + (size_t)cut * w * 3;
@@ -1009,6 +1037,7 @@ INT_PTR CALLBACK panelProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
         if (LOWORD(wp) == ID_NOISE && HIWORD(wp) == CBN_SELCHANGE) { g_show = (int)SendMessageW(g_noise, CB_GETCURSEL, 0, 0); return TRUE; }
+        if (LOWORD(wp) == ID_SHARPENING) { g_sharpening = SendMessageW((HWND)lp, BM_GETCHECK, 0, 0) == BST_CHECKED; return TRUE; }
         if (LOWORD(wp) == ID_PICK) { SendMessageW(g_main, WM_COMMAND, wp, lp); return TRUE; }  // handled with the picture clicks
         if (LOWORD(wp) == ID_DARK) {
             if (!capturing().empty()) { g_darkStop = true; return TRUE; }  // Stop
@@ -1039,8 +1068,8 @@ INT_PTR CALLBACK panelProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
             TASKDIALOGCONFIG c = {sizeof c};
             c.hwndParent = dlg, c.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
             c.dwCommonButtons = TDCBF_CANCEL_BUTTON;
-            c.pszWindowTitle = L"Calibrate for dim light", c.pszMainInstruction = title.c_str();
-            c.pszContent = L"This finds the grain that stays in the same place in dim light, and takes it away from then on.\n\n"
+            c.pszWindowTitle = L"Capture flat frames", c.pszMainInstruction = title.c_str();
+            c.pszContent = L"Flat frames are pictures of something evenly lit. They show how unevenly the pixels see dim light: grain that stays in the same place. It is taken away from then on.\n\n"
                            L"1. Show a white picture on the phone, full screen, at the lowest brightness. Turn off automatic brightness, and let the screen stay on for two minutes or more.\n"
                            L"2. Lay the lens on the middle of it and cover both with a cloth.\n\n"
                            L"It takes about a minute, once for each camera, and covers every mode. Take dark frames first, if you haven't.";
@@ -1102,7 +1131,10 @@ INT_PTR CALLBACK panelProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_NOTIFY: {
         auto *nm = (NMHDR *)lp;
         if (nm->idFrom == ID_ABOUT && (nm->code == NM_CLICK || nm->code == NM_RETURN)) {
-            ShellExecuteW(dlg, nullptr, ((NMLINK *)lp)->item.szUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            wchar_t folder[MAX_PATH] = L"";  // the guide is next to this app
+            GetModuleFileNameW(nullptr, folder, MAX_PATH);
+            if (wchar_t *end = wcsrchr(folder, L'\\')) *end = 0;
+            ShellExecuteW(dlg, nullptr, ((NMLINK *)lp)->item.szUrl, nullptr, folder, SW_SHOWNORMAL);
             return TRUE;
         }
         break;
@@ -1136,7 +1168,7 @@ void showInfo() {
         std::lock_guard<std::mutex> lk(g_pic.lock);
         stacked = g_pic.stacked, strength = g_pic.strength, l = g_pic.live, have = g_pic.haveLive, w = g_pic.w, h = g_pic.h, fps = g_pic.fps, src = g_pic.source;
     }
-    if (have) g_panel.live(g_panelDlg, l);
+    if (have) g_panel.live(g_panelDlg, l, w == 320 ? 276 : 508);
     if (fps > 0) g_panel.strength(g_panelDlg, strength);
     const Settings s = loadSettings(g_shownIs);
     const double frameMs = 1000.0 / (std::max)(fps, 1), expMs = fmin(frameMs, l.exposure * frameMs / (w == 320 ? 278 : 510));  // a frame at most
@@ -1403,14 +1435,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_pick = g_panel.add(g_panelDlg, Panel::kWhiteTab, L"BUTTON", L"Pick a white spot", BS_PUSHBUTTON | WS_TABSTOP,
                              60, Panel::kWbBottom, 100, 14, ID_PICK);  // with the white balance controls
         g_mode = make(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, ID_MODE);  // the preview's own mode
-        for (SIZE z : {SIZE{640, 480}, SIZE{640, 360}, SIZE{320, 240}})
+        for (SIZE z : {SIZE{640, 480}, SIZE{640, 400}, SIZE{640, 360}, SIZE{320, 240}})
             for (int f : Camera::rates(z.cx)) {
-                const bool wide = z.cy == 360;
-                if (wide && (f < 30 || f == 33 || f == 40)) continue;  // not in the driver's list either
+                const int cut = z.cx == 640 ? (480 - z.cy) / 2 : 0;
+                if (cut && (f < 30 || f == 33 || f == 40)) continue;  // not in the driver's list either
                 wchar_t t[64];
                 swprintf_s(t, L"%d \u00d7 %d at %d fps", z.cx, z.cy, f);
                 int i = (int)SendMessageW(g_mode, CB_ADDSTRING, 0, (LPARAM)t);
-                SendMessageW(g_mode, CB_SETITEMDATA, i, MAKELPARAM(z.cx, f | wide << 15));
+                SendMessageW(g_mode, CB_SETITEMDATA, i, MAKELPARAM(z.cx | cut << 10, f));
                 if (z.cy == 480 && f == 60) SendMessageW(g_mode, CB_SETCURSEL, i, 0);
             }
         g_camera = make(WC_TABCONTROLW, L"", TCS_FIXEDWIDTH | TCS_TOOLTIPS | TCS_FOCUSNEVER | WS_CLIPCHILDREN | WS_TABSTOP, ID_CAMERA);
@@ -1418,14 +1450,19 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         theme::barTabs(g_camera, dlu(58));
         g_dark = g_panel.add(g_panelDlg, Panel::kProcessingTab, L"BUTTON", L"Capture dark frames...", BS_PUSHBUTTON | WS_TABSTOP,
                              7, Panel::kDarkBottom, 90, 14, ID_DARK);
-        g_pixels = g_panel.add(g_panelDlg, Panel::kProcessingTab, L"BUTTON", L"Calibrate for dim light...", BS_PUSHBUTTON | WS_TABSTOP,
+        g_pixels = g_panel.add(g_panelDlg, Panel::kProcessingTab, L"BUTTON", L"Capture flat frames...", BS_PUSHBUTTON | WS_TABSTOP,
                                7, Panel::kDarkBottom + 18, 90, 14, ID_PIXELS);
         g_darkText = g_panel.add(g_panelDlg, Panel::kProcessingTab, L"STATIC", L"", SS_LEFT, 101, Panel::kDarkBottom - 1, 138, 34, ID_DARK_TEXT);
         g_panel.add(g_panelDlg, Panel::kProcessingTab, L"STATIC", L"Show", SS_LEFT, 7, Panel::kDarkBottom + 41, 40, 10, 0);
         g_noise = g_panel.add(g_panelDlg, Panel::kProcessingTab, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, 60, Panel::kDarkBottom + 39, 172, 120, ID_NOISE);
-        for (const wchar_t *t : {L"The picture", L"The saved dark frames", L"How much each pixel changes, live", L"Bias frames, live (electronic noise)", L"Dark minus bias frames (sensor noise)",
+        for (const wchar_t *t : {L"The picture", L"The saved dark frames", L"The saved flat frames", L"How much each pixel changes, live", L"Bias frames, live (electronic noise)", L"Dark minus bias frames (sensor noise)",
                                  L"How much each pixel varies in bias frames", L"One bias frame less their mean"}) SendMessageW(g_noise, CB_ADDSTRING, 0, (LPARAM)t);
         SendMessageW(g_noise, CB_SETCURSEL, 0, 0);
+        theme::tip(g_dark, L"Do this once for each camera. Cover the lens completely, for example with a cap of foil under a cloth. The camera then measures its own stripes and specks, which are taken out of every picture from then on. Half a minute for one mode, eight minutes for all.");
+        theme::tip(g_pixels, L"Do this once for each camera, after the dark frames. Lay the lens flat on a phone that shows a white picture at its lowest brightness, and cover both with a cloth. About half of the grain that stays in place in dim light is gone from then on. It takes about a minute.");
+        theme::tip(g_noise, L"For the curious: the camera's own noise as a picture. Leave it on The picture. It changes only this window, not other apps.");
+        theme::tip(g_panel.add(g_panelDlg, Panel::kPictureTab, L"BUTTON", L"Show sharpening", BS_AUTOCHECKBOX | WS_TABSTOP, 158, Panel::kStackedHeight - 21, 80, 12, ID_SHARPENING),
+                   L"Only what LumaSharpen adds, to find its best Strength and Limit: grey is no change, brighter and darker is what is added and taken away, 4 times as strong as in the picture. Only in this window.");
         showDark();
         for (int i : {0, 1}) {  // the histogram beside the settings that it is for; the Picture tab has it behind the curve
             const int tab = i ? Panel::kWhiteTab : Panel::kCameraTab, tall = i ? 90 : 77;
@@ -1435,6 +1472,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const POINT cam = g_panel.second(Panel::kCameraTab);
         g_sleep = g_panel.add(g_panelDlg, Panel::kCameraTab, L"BUTTON", L"Let the cameras sleep while no app uses them", BS_AUTOCHECKBOX | WS_TABSTOP, cam.x + 7, cam.y + 104, 225, 12, ID_SLEEP);
         g_sleepText = g_panel.add(g_panelDlg, Panel::kCameraTab, L"STATIC", L"", SS_LEFT, cam.x + 18, cam.y + 117, 214, 20, ID_SLEEP_TEXT);
+        theme::tip(g_sleep, L"Saves some power. The camera falls asleep after some seconds and wakes when an app opens it. Windows asks for administrator rights; then unplug the cameras and plug them in again.");
         g_rename = g_panel.add(g_panelDlg, Panel::kCameraTab, L"BUTTON", L"Rename this camera...", BS_PUSHBUTTON | WS_TABSTOP, 71, cam.y + 139, 90, 14, ID_RENAME);  // beside Defaults
         EnableWindow(g_rename, FALSE);
         // Sound tab: under the clean-up controls whether it works here; then a meter per channel, and the level.
@@ -1461,8 +1499,17 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int aboutTab = g_panel.addTab(L"About");
         g_panel.add(g_panelDlg, aboutTab, L"SysLink",
                     L"PS3 Eye Camera " APP_VERSION_TEXT L" by CeeJay.dk (<a href=\"https://ceejay.dk\">ceejay.dk</a>)\nNew versions: <a href=\"https://github.com/CeeJayDK/PS3Eye-for-Windows/releases\">github.com/CeeJayDK/PS3Eye-for-Windows</a>"
-                    L"\n\nThe guide (Guide.txt) is next to this app in its install folder.",
-                    0, 7, Panel::kTop + 4, 230, 60, ID_ABOUT);
+                    L"\n\nTHE BEST PICTURE AND SOUND\nRest the mouse on any setting to read what it does."
+                    L"\n\nCamera: turn on Automatic exposure and gain, Keep detail in the brightest parts and Two exposures in turn. Set Light flicker to Automatic and leave the two options under it on."
+                    L"\n\nWhite balance: Automatic."
+                    L"\n\nProcessing: do these two once for each camera. They clearly make the picture better, most of all in dim light:"
+                    L"\n1. Capture dark frames, with the lens covered. This takes away the camera's own stripes and specks."
+                    L"\n2. Capture flat frames, with the lens on a phone that shows white. This takes away much of the grain that stays in place."
+                    L"\nThen turn on the Noise filter, with Automatic. It averages the last pictures where nothing moves, so grain goes and moving things stay sharp."
+                    L"\n\nPicture: turn on Automatic levels."
+                    L"\n\nSound: it is good as it comes. Keep Clean up the sound on, and Voice filter too, except for music."
+                    L"\n\n<a href=\"Guide.txt\">Open the whole guide</a>",
+                    0, 7, Panel::kTop + 4, 230, Panel::kStackedHeight - Panel::kTop - 12, ID_ABOUT);
         openMic();
         showMicVolume();
         showTest();
@@ -1548,7 +1595,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_MODE:
             if (HIWORD(wp) == CBN_SELCHANGE) {
                 LPARAM d = SendMessageW(g_mode, CB_GETITEMDATA, SendMessageW(g_mode, CB_GETCURSEL, 0, 0), 0);
-                g_wide = HIWORD(d) >> 15, g_want = (uint32_t)LOWORD(d) | (uint32_t)(HIWORD(d) & 0x7FFF) << 16;
+                g_cut = LOWORD(d) >> 10, g_want = (uint32_t)(LOWORD(d) & 1023) | (uint32_t)HIWORD(d) << 16;
             }
             break;
         }

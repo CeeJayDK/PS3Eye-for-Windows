@@ -44,7 +44,7 @@ class Processor {
 public:
     Processor() { set(Settings()); }
     void configure(int w, int h);  // w: a multiple of 16 (rows are written 16 pixels at a time), at most 640
-    // Writes only this many rows, from the middle: 640 x 360 is what a 16:9 program wants. Everything still works on the whole picture.
+    // Writes only this many rows, from the middle: 640 x 360 is what a 16:9 program wants, 640 x 400 a 16:10 one. Everything still works on the whole picture.
     // From configure() on it is all rows. An even number, and evenly many left out above and below.
     void showRows(int rows) { cut_ = (h_ - rows) / 2; }
     bool shown() const { return nextPair_ >= h_ - cut_; }  // those rows are done; the frame itself may need more rows()
@@ -55,7 +55,7 @@ public:
     // A full pixel between two of its colour that are not is an error of the sensor's (see rows()): what it should be. p[-2] and p[2] have to exist.
     static uint8_t lone(const uint8_t *p) { return p[0] == 255 && p[-2] < 240 && p[2] < 240 ? (uint8_t)((p[-2] + p[2] + 1) / 2) : p[0]; }
     // Of the frame about to begin (Camera::live), so call it after Camera::beginFrame. The rest: with two exposures in turn, see merge().
-    void setExposure(int lines, int turn = 0, float light = 1, float own = 1, float red = 1, float blue = 1) { wantExposure_ = lines, turn_ = turn, light_ = light, own_ = own, times_[1] = red, times_[2] = blue; }
+    void setExposure(int lines, int turn = 0, float light = 1, float own = 1, float red = 1, float blue = 1, float asked = 0) { asked_ = asked, wantExposure_ = lines, turn_ = turn, light_ = light, own_ = own, times_[1] = red, times_[2] = blue; }
     // Automatic exposure keeps the sensor's gain at 4x at most: more only lifts the picture and blows out what is bright
     // (measured 23 December). The rest is done here, after the noise filter, from its 16-bit average. From the streaming thread.
     void setLift(double lift);
@@ -72,11 +72,14 @@ public:
     // id: counts up by one per camera frame, so that the light's phase is right after frames nobody asked for; 0: not known.
     void begin(Format f, uint8_t *out, bool bottomUp, uint64_t id = 0);
     bool rows(const uint8_t *bayer, int ready);
+    bool onlySharpening = false;  // the picture is what LumaSharpen adds, 4 times as strong on grey, as its show_sharpen. From the thread that calls begin()
     static void curve(const Settings &s, uint8_t lut[3][256]);  // the picture adjustments for red, green and blue
     // The black and white point in use, found or set (Settings::blackPoint). From the streaming thread.
     static bool toned;  // off: Settings::tone is ignored, for tests that compare whole codes
     void resume(const Kept &k);      // starts from these levels, and forgets the frames before; between frames, on the thread that calls begin()
-    void keep(Kept &k) const { k.black = blackAt_, k.white = whiteAt_, k.room = room_; }
+    void keep(Kept &k) const { k.black = blackAt_, k.white = whiteAt_, k.room = room_, k.top = turn_ ? toneTop_ : 1; }
+    // Two exposures take turns and only one of them has been seen yet: not a picture to show.
+    bool half() const { return turn_ && !pairs_ && !begun_; }
     // How strong the noise filter is now, as Settings::denoiseStrength has it; 0: off.
     int strength() const { return t_.denoise && stacked_ > 0 ? (std::min)((std::max)((int)lround(100 * log(stacked_ / 2) / log(kMostFrames / 2.0)), 1), 100) : 0; }
     void levels(int &black, int &white) const { black = (int)lround(blackAt_), white = (int)lround(whiteAt_); }
@@ -211,10 +214,12 @@ private:
     // Two exposures in turn, see merge(). Light is above black, in 1/16 codes, with what the picture as a whole is to look like as the measure.
     static constexpr int kLevels = 60, kLightBlack = 256, kWhite = 3840, kMostLight = 8 * kWhite - 512;
     int turn_ = 0;                     // Camera::Turn
-    float light_ = 1, own_ = 1, times_[3] = {1, 1, 1};  // Camera::Live's light, own, and green, red and blue times
+    float light_ = 1, own_ = 1, times_[3] = {1, 1, 1}, asked_ = 0;  // Camera::Live's light, own, green, red and blue times, and asked(); 0: unknown
     int merged_ = 0;                   // rows done
-    struct Seen { std::vector<int16_t> light; uint64_t id = 0; float is = 0, counts = 1; int16_t fade = 0, full = 0; int rows = 0; } seen_[2];  // the last long frame and the last short one; is: Live::light, 0: none; counts: 1 / its noise squared
+    struct Seen { std::vector<int16_t> light; uint64_t id = 0; float is = 0, counts = 1, asked = 0; int16_t fade = 0, full = 0; int rows = 0; } seen_[2];  // the last long frame and the last short one; is: Live::light, 0: none; counts: 1 / its noise squared
     bool pairs_ = false;               // the other one is there
+    bool begun_ = false;               // it was, since the mode began
+    float keptTop_ = 1;                // what toneTop_ starts from
     int16_t here_[3][256];             // this frame's codes to light, for green, red and blue
     int16_t emptied_[256];             // the darker one's codes to linear light, black 0, without what was left over from the frame before
     int emptiedFor_[2] = {};           // the rows of both that was made for
@@ -238,7 +243,7 @@ private:
     int above_[72] = {}, cellsSeen_ = 0;        // cells of the short frame up to 1, 1.1, 1.2 .. 8 times white and over; and all that were looked at
     float quiet_[kLevels];             // by brightness: what a quarter of the cells differ less than, between the two
     float per_[kLevels];               // from that, for this frame
-    float black_[2][2] = {};           // by Bayer position: added to the short one's light, as its black is up to 2 codes off the long one's
+    float black_[2][2] = {};           // by Bayer position: added to the short one's light, as its black is up to 5 codes off the long one's
     int blackKnown_ = 0;               // short frames it was learnt from; anew when their gain is another
     float blackOwn_ = 0;               // that gain
     int darker_[2][2], darks_;         // where both are dark, in this frame: how much brighter the long one is, summed over how many pixels

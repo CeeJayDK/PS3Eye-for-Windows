@@ -146,9 +146,9 @@ int main(int argc, char **argv) {
         }
         DeleteMediaType(mt);
     };
-    if (file) {  // 640@75, 320@187 and the last five 4:3 modes (120, 100, 375, 300 and 250 fps), then those of 640x360
+    if (file) {  // 640@75, 320@187 and the last five 4:3 modes (120, 100, 375, 300 and 250 fps), then those of 640x360 and 640x400
         for (int c = 0; c < count; c++)
-            if (c / 3 == 1 || c / 3 == 6 || c >= count - 36) run(c, 1500, true);
+            if (c / 3 == 1 || c / 3 == 6 || c >= count - 57) run(c, 1500, true);
     }
     if (other != GUID_NULL || file) {
         for (int c = 0; !file && c < count && c < 3; c++) run(c, 2000, true);

@@ -27,9 +27,9 @@ void stroke(HDC dc, COLORREF c, int width, std::initializer_list<POINT> p) {
     SelectObject(dc, old), DeleteObject(pen);
 }
 
-const wchar_t *const kGlyph = L"PS3EyeGlyph", *const kBarTabs = L"PS3EyeBarTabs";
+const wchar_t *const kGlyph = L"PS3EyeGlyph", *const kBarTabs = L"PS3EyeBarTabs", *const kIdle = L"PS3EyeIdle";
 const int kBar = 36;
-constexpr COLORREF kWarning = RGB(255, 190, 60);
+constexpr COLORREF kWarning = RGB(255, 207, 69);  // MonitorMage's sun
 enum { ID_MINIMISE = 40001, ID_MAXIMISE, ID_CLOSE };  // the bar's own buttons
 const wchar_t *const kColour[] = {L"PS3EyeFrom", L"PS3EyeMiddle", L"PS3EyeTo"};
 COLORREF colourAt(HWND slider, double at) {  // 0..1 along the track
@@ -61,6 +61,27 @@ void drawSlider(HWND w, HDC dc, bool enabled) {
     box(dc, thumb, ink, coloured ? kText : ink, px(w, 3));
 }
 
+// A thin outline as MonitorMage's icons: drawn four times as large and scaled down, so that its slopes are smooth.
+void drawWarning(HWND w, HDC dc, int x, int y, int size, COLORREF back) {
+    const int n = 4, all = size * n;
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, all, all);
+    HGDIOBJ had = SelectObject(mem, bmp);
+    const RECT r = {0, 0, all, all};
+    SetDCBrushColor(mem, back), FillRect(mem, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+    const LOGBRUSH ink = {BS_SOLID, kWarning, 0};
+    HPEN pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND, n * px(w, 5) / 4, &ink, 0, nullptr);
+    HGDIOBJ old = SelectObject(mem, pen);
+    SelectObject(mem, GetStockObject(NULL_BRUSH));
+    auto at = [&](double u) { return (LONG)(u * all / 14 + 0.5); };  // on a grid of 14
+    const POINT sign[] = {{at(7), at(1.4)}, {at(13.1), at(12.4)}, {at(0.9), at(12.4)}}, stem[] = {{at(7), at(5.4)}, {at(7), at(8.4)}}, dot[] = {{at(7), at(10.4)}, {at(7), at(10.45)}};
+    Polygon(mem, sign, 3), Polyline(mem, stem, 2), Polyline(mem, dot, 2);
+    SetStretchBltMode(dc, HALFTONE), SetBrushOrgEx(dc, 0, 0, nullptr);
+    StretchBlt(dc, x, y, size, size, mem, 0, 0, all, all, SRCCOPY);
+    SelectObject(mem, old), SelectObject(mem, had);
+    DeleteObject(pen), DeleteObject(bmp), DeleteDC(mem);
+}
+
 void drawTabs(HWND w, HDC dc, const RECT &all) {
     const int selected = TabCtrl_GetCurSel(w), n = TabCtrl_GetItemCount(w);
     const bool browser = GetPropW(w, kBarTabs);
@@ -80,14 +101,8 @@ void drawTabs(HWND w, HDC dc, const RECT &all) {
         if (it.lParam) {  // warn() left room for it before the name
             SIZE s;
             GetTextExtentPoint32W(dc, text, (int)wcslen(text), &s);
-            const int size = px(w, 14), x = (std::max)((r.left + r.right - s.cx) / 2, r.left + px(w, 3)), y = (r.top + r.bottom - size) / 2, c = x + size / 2, one = px(w, 1);
-            const POINT sign[] = {{c, y}, {x + size, y + size - one}, {x, y + size - one}};
-            SelectObject(dc, GetStockObject(DC_BRUSH)), SelectObject(dc, GetStockObject(DC_PEN));
-            SetDCBrushColor(dc, kWarning), SetDCPenColor(dc, kWarning);
-            Polygon(dc, sign, 3);
-            const RECT bar = {c - one, y + px(w, 5), c + one, y + px(w, 9)}, dot = {c - one, y + px(w, 10), c + one, y + px(w, 12)};
-            SetDCBrushColor(dc, RGB(0, 0, 0));
-            for (const RECT &b : {bar, dot}) FillRect(dc, &b, (HBRUSH)GetStockObject(DC_BRUSH));
+            const int size = px(w, 14), x = (std::max)((r.left + r.right - s.cx) / 2, r.left + px(w, 3)), y = (r.top + r.bottom - size) / 2;
+            drawWarning(w, dc, x, y, size, browser && i == selected ? kSurface : kBack);
         }
         if (i == selected && !browser) {
             const RECT line = {r.left, r.bottom - px(w, 2), r.right, r.bottom};
@@ -103,7 +118,7 @@ void draw(HWND w, HDC dc, RECT r) {
     FillRect(dc, &r, backBrush());
     wchar_t cls[32], text[200];
     GetClassNameW(w, cls, 32), GetWindowTextW(w, text, 200);
-    const bool enabled = IsWindowEnabled(w), hides = SendMessageW(w, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS, focused = GetFocus() == w && !hides;
+    const bool enabled = IsWindowEnabled(w) && !GetPropW(w, kIdle), hides = SendMessageW(w, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS, focused = GetFocus() == w && !hides;
     const COLORREF ink = enabled ? kText : kBorder;
     SelectObject(dc, (HFONT)SendMessageW(w, WM_GETFONT, 0, 0));
     SetBkMode(dc, TRANSPARENT), SetTextColor(dc, ink);
@@ -211,7 +226,7 @@ LRESULT CALLBACK controlProc(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, D
         break;
     case WM_NCDESTROY:
         for (auto p : kColour) RemovePropW(w, p);
-        RemovePropW(w, kGlyph), RemovePropW(w, kBarTabs);
+        RemovePropW(w, kGlyph), RemovePropW(w, kBarTabs), RemovePropW(w, kIdle);
         RemoveWindowSubclass(w, controlProc, 1);
     }
     return DefSubclassProc(w, msg, wp, lp);
@@ -288,14 +303,21 @@ void barButton(HWND b, wchar_t glyph) {
     tip(b, name);
 }
 
-void tip(HWND c, const wchar_t *text) {
-    HWND w = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, GetParent(c), nullptr, nullptr, nullptr);
-    TOOLINFOW t = {TTTOOLINFOW_V1_SIZE, TTF_IDISHWND | TTF_SUBCLASS, GetParent(c), (UINT_PTR)c};
+HWND tips(HWND owner) {
+    HWND w = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, owner, nullptr, nullptr, nullptr);
+    SendMessageW(w, TTM_SETMAXTIPWIDTH, 0, px(owner, 320));  // so that long texts wrap
+    SendMessageW(w, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
+    return w;
+}
+
+void tip(HWND w, HWND c, const wchar_t *text, const RECT *part) {
+    TOOLINFOW t = {TTTOOLINFOW_V1_SIZE, (part ? 0u : TTF_IDISHWND) | TTF_SUBCLASS, part ? c : GetParent(c), part ? (UINT_PTR)SendMessageW(w, TTM_GETTOOLCOUNT, 0, 0) : (UINT_PTR)c};
+    if (part) t.rect = *part;
     t.lpszText = (LPWSTR)text;
     SendMessageW(w, TTM_ADDTOOLW, 0, (LPARAM)&t);
-    SendMessageW(w, TTM_SETMAXTIPWIDTH, 0, px(c, 320));  // so that long texts wrap
-    SendMessageW(w, TTM_SETDELAYTIME, TTDT_AUTOPOP, 20000);
 }
+
+void tip(HWND c, const wchar_t *text) { tip(tips(GetParent(c)), c, text); }
 
 void bar(HWND w) {
     if (!on()) return;
@@ -305,6 +327,13 @@ void bar(HWND w) {
         control(b), barButton(b, o.glyph);
     }
     SetWindowPos(w, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);  // asks WM_NCCALCSIZE again
+}
+
+void idle(HWND c, bool yes) {
+    if (yes == (GetPropW(c, kIdle) != nullptr)) return;
+    if (yes) SetPropW(c, kIdle, (HANDLE)1);
+    else RemovePropW(c, kIdle);
+    InvalidateRect(c, nullptr, FALSE);
 }
 
 void warn(HWND tabs, int i, bool yes) {

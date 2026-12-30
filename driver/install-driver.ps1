@@ -187,7 +187,7 @@ try {
     }
     catch { Log "Cleaning up older packages: $($_.Exception.Message)" }  # the new one works all the same
     Log 'Done.'
-    exit 0
+    exit $(if ($code -eq 3010) { 3010 } else { 0 })  # 3010: Windows needs a restart
 }
 catch {
     Log "ERROR: $($_.Exception.Message) $($_.InvocationInfo.PositionMessage)"

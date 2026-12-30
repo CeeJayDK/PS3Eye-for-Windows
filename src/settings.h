@@ -49,7 +49,7 @@ struct Settings {
     int gamma = 100;           // 50..200: midtones; output = input ^ (100 / gamma)
     int saturation = 100;      // 0..300 %
     int demosaic = 1;          // 1: sharper, following edges (Processor::toGreen), 0: bilinear
-    int sharpen = 0;           // CeeJay's LumaSharpen, after the adjustments: 0 off, else its pattern: 1 normal, 2 wider, 3 pyramid
+    int sharpen = 2;           // CeeJay's LumaSharpen, after the adjustments: 0 off, else its pattern: 1 normal, 2 wider, 3 pyramid
     int sharpness = 65;        // 10..300 %: its strength
     int sharpLimit = 35;       // 5..200, in thousandths of the whole range: the most a pixel may change, which keeps halos away
     int vibrance = 0;          // -100..100 %: saturation for colours that have little, less the more a colour has (SweetFX)
@@ -108,6 +108,8 @@ bool loadDark(const std::wstring &camera, int w, int fps, DarkMaps &m);  // fals
 bool saveDark(const DarkMaps &m);
 int darkCount(const std::wstring &camera, bool bias = false);  // modes with dark frames, or with bias frames
 bool hasDark(const std::wstring &camera, int width, int fps);     // either of them
+int darkRate(int width, int fps);                                 // whose dark frames a mode uses
+inline bool darkFits(int black) { return black > 16 * 64 && black < 20 * 64; }  // a black level at gain 0 (Q6)
 // What every pixel shows too much or too little in dim light: nothing without light, about half a code from a light of 5 on, and it changes
 // slowly from there. It goes by the light the pixel got, whatever the exposure time (measured 29 December). So it is kept for these amounts
 // of light, codes above black at gain step kPixelStep, in 1/32 codes there: level by level, each 640 x 480.
@@ -128,6 +130,7 @@ struct Kept {
     int less = 0;                            // Camera::AutoValues
     double red = 0, green = 0, blue = 0;     // green 0: not known
     double black = 0, white = 255, room = 0.35;  // Processor's levels
+    double top = 1;                          // and its toneTop_
 };
 Kept keptFor(const std::wstring &camera);
 void keep(const std::wstring &camera, const Kept &k);

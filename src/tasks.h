@@ -65,7 +65,7 @@ private:
 };
 
 // Average luminance and colour statistics of a raw frame's middle, for tests and the app.
-struct RawStats { double y, clipped, logR, logB; int top, peak; double both; int peaks[3]; double dim; };  // dim: y with nothing counted as brighter than half; top: 0.2 % of the raw frame is brighter; peak: 0.05 %; both: two colours are blown out there; peaks: of green, red, blue
+struct RawStats { double y, clipped, logR, logB; int top, peak; double both; int peaks[3]; double dim; float over[256]; };  // over: how much of the picture has a colour of this raw code or more;  // dim: y with nothing counted as brighter than half; top: 0.2 % of the raw frame is brighter; peak: 0.05 %; both: two colours are blown out there; peaks: of green, red, blue
 RawStats rawStats(const uint8_t *bayer, int w, int h, const uint8_t (*lift)[4096] = nullptr);  // lift: Processor::liftCurve for green, red and blue, without one 1; the rest is of the raw frame
 
 // Our automatic exposure and gain (with anti-flicker: whole cycles of mains-powered light) and white balance (gains that make
@@ -91,23 +91,30 @@ public:
     static constexpr double kRefRedOverGreen = 46.0 / 67, kRefBlueOverGreen = 255.0 / 67;
 private:
     static double mostLines(int lines, int fps, const Settings &s);
+    // Whether two exposures in turn help in this light. The long one is always a whole frame, so when that is `times` what the picture needs,
+    // more burns out in it than would in a picture of the right brightness, and only the few rows of the darker one are left to show it. Near a
+    // lamp that gave blue and yellow rings. A window fills as much in both. `had`: this frame's light, likewise. Asked only up to kSlow fps:
+    // from 25 up the lamp's detail is worth more than the slight blue of the darkest parts (30 December).
+    static bool helps(const RawStats &st, double had, double times, bool on);
+    static constexpr int kSlow = 24;
     static void divide(Camera::AutoValues &v, double total, double most, int w, int fps, int lines, double maxLines, const Settings &s);  // light into exposure, gain and lift
-    static constexpr double kMostGain = 4, kMostLift = 7.75;
+    static constexpr double kMostGain = 4, kMostLift = 7.75, kColourBy = 1.5;
+    static constexpr double kHelps = 1.5, kHelpsStill = 1.8;  // how many times as much of the picture may burn out in the long one
     double rate_ = 0;                  // rows a second, 0: not resumed
     double exposure_ = 0;              // lines x gain x lift; 0: not started
     struct Wanted {  // the light the scene asks for (logarithm of exposure_) and its change per frame: a Kalman filter over what each frame says
         double is = 0, rate = 0, a = 1, b = 0, c = 0;  // a, b, c: how unsure it is of them
         int odd = 0;                                   // frames in a row that say something else entirely
-        bool see(double says, double noise, int frames);  // false: too odd to believe yet
-    } wanted_, full_;                  // full_: the sensor's light that brings the brightest parts close to white
+        bool see(double says, double noise, double frames);  // false: too odd to believe yet
+    } wanted_, full_, wantsRed_, wantsBlue_;  // full_: the sensor's light that brings the brightest parts close to white; the last two: the gain the scene asks for, against green's
     double longWants_ = 0;             // what the last long frame says
     bool known_ = false;               // the camera uses values of ours, so its Live is true
     bool gliding_ = false;             // small corrections are made in small steps until it is hit, not in one that shows
     double extra_ = 1;                 // times more light than exposure_, as the scene has nothing that blows out
+    bool vain_ = false;               // something is over white, but two exposures would not help
     int blown_ = 0;                    // frames in a row with large parts blown out: one alone is a flash
     double most_ = 0;                  // the most lines x gain the sensor may use now
     double r_ = 100, g_ = 128, b_ = 200;  // white balance gains, as found so far
-    double lr_ = 0, lb_ = 0;          // colour error, averaged over about a second: one frame's is noisy in dim light
     bool wbMoving_ = false;           // correcting until the average error is small, then holding
     int tick_ = 0;
     bool up_ = false;                 // what calm_ counts is more, not less

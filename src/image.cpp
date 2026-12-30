@@ -177,7 +177,7 @@ void Processor::curve(const Settings &s, uint8_t lut[3][256]) {
 }
 
 void Processor::resume(const Kept &k) {
-    blackAt_ = k.black, whiteAt_ = k.white, room_ = (float)k.room;
+    blackAt_ = k.black, whiteAt_ = k.white, room_ = (float)k.room, keptTop_ = (float)k.top, begun_ = false;
     looked_ = 0, memset(dims_, 0, sizeof dims_), memset(lows_, 0, sizeof lows_), memset(highs_, 0, sizeof highs_), memset(giving_, 0, sizeof giving_);
     const int cut = cut_;
     if (w_) configure(w_, h_), cut_ = cut;
@@ -495,7 +495,7 @@ void Processor::beginMerge(uint64_t id) {
     const size_t n = (size_t)w_ * h_;
     const int k = turn_ == Camera::kShort;
     Seen &now = seen_[k];
-    const Seen &other = seen_[!k];
+    Seen &other = seen_[!k];
     if (both_.size() != n) {
         both_.assign(n, 0);
         for (Seen &v : seen_) v.light.assign(n, 0), v.is = 0;
@@ -505,7 +505,15 @@ void Processor::beginMerge(uint64_t id) {
     merged_ = darks_ = 0, memset(darker_, 0, sizeof darker_);
     for (int i = 0; i < kLevels; i++) per_[i] = 1 / (9.4f * quiet_[i]);  // alike up to 3 standard deviations, different from 6 on, which is 1.8 and 3.7 of a single cell
     light_ = (std::min)((std::max)(light_, 0.1f), 100.0f);
+    // Light is counted in what the picture is to have. When that changes, the other frame's is still in the old measure: one picture
+    // came out darker or brighter whenever the exposure moved (30 December: 5 codes for a step of 12 %, after another mode was picked).
+    if (const float by = asked_ / other.asked; other.is > 0 && asked_ > 0 && other.asked > 0 && by != 1) {
+        for (int16_t &v : other.light) v = (int16_t)(std::min)((std::max)(v * by, -(float)kMostLight), (float)kMostLight);
+        other.fade = (int16_t)(std::min)(other.fade * by, 32000.0f), other.full = (int16_t)(std::min)(other.full * by, 32000.0f), other.asked = asked_;
+    }
+    now.asked = asked_;
     pairs_ = other.is > 0 && (!id || !other.id || (id > other.id && id - other.id < 30));
+    begun_ |= pairs_;
     now.rows = (std::max)(wantExposure_, 1);
     if (k && other.rows && (emptiedFor_[0] != now.rows || emptiedFor_[1] != other.rows || emptiedOwn_ != own_)) {
         emptiedFor_[0] = now.rows, emptiedFor_[1] = other.rows, emptiedOwn_ = own_;
@@ -534,6 +542,7 @@ void Processor::beginMerge(uint64_t id) {
     if (k) memset(above_, 0, sizeof above_), cellsSeen_ = 0;
     logs_.assign((size_t)80 * (h_ * 80 / w_), 0.0f), squares_ = logs_;
     if (baseBy_.size() != logs_.size()) baseBy_ = baseAt_ = logs_, based_ = false;
+    if (tone_.empty()) toneTop_ = brightest_ = keptTop_, keptTop_ = 1;
     if (tone_.empty() || fabsf(brightest_ / toneTop_ - 1) > 0.04f || (brightest_ == 1 && toneTop_ > 1) || fabsf(room_ - roomed_) > 0.01f) {
         roomed_ = room_;
         toneTop_ *= (std::min)((std::max)(brightest_ / toneTop_, 0.97f), 1.03f);
@@ -556,14 +565,16 @@ void Processor::beginMerge(uint64_t id) {
 // that are nearly as bright. In warm light red and green are blown out long before blue is. With all of them blown out it is as bright as
 // what blows out the last of them. A colour is never made darker than it was seen, so a red lamp stays red.
 // At 1x the pixels themselves run full, and 6 % of what is too much for green and red goes to the others (measured 28 December).
+// At 640 x 480 and 120 fps (early_) a pixel comes out full from code 163 on, half of them by code 190, each from a point of its own
+// (30 December). So full says little there, and such a colour can also be made darker than it was seen.
 void Processor::rebuild(const uint8_t *upper, const uint8_t *lower, int16_t *up, int16_t *low) {
-    const float seen[3] = {(up[0] + low[1]) / 2.0f, (float)up[1], (float)low[0]}, spill = own_ < 1.5f ? 0.062f : 0;
+    const float seen[3] = {(up[0] + low[1]) / 2.0f, (float)up[1], (float)low[0]}, spill = own_ < 1.5f && !early_ ? 0.062f : 0;
     const int codes[3] = {(std::max)(upper[0], lower[1]), upper[1], lower[0]};
     auto blown = [](int code) { return (std::min)((std::max)((code - 240) / 15.0f, 0.0f), 1.0f); };
     float part[3], most[3];
     int last = 0;
     for (int c = 0; c < 3; c++) {
-        part[c] = blown(codes[c]), most[c] = here_[c][255];
+        part[c] = blown(codes[c]), most[c] = here_[c][early_ ? 190 : 255];
         if (most[c] / tint_[c] > most[last] / tint_[last]) last = c;
     }
     float light = 0, sure = 0;
@@ -571,10 +582,15 @@ void Processor::rebuild(const uint8_t *upper, const uint8_t *lower, int16_t *up,
         float over = 0, by = 0;
         if (spill) for (int o = 0; o < 3; o++) if (o != c) over += part[o], by += part[o] * tint_[o] / most[o];
         const float w = 1 - part[c] + (c == last ? 0.01f : 0);
-        light += w * (seen[c] + spill * most[c] * over) / (tint_[c] + spill * most[c] * by), sure += w;
+        light += w * ((early_ ? (std::min)(seen[c], most[c]) : seen[c]) + spill * most[c] * over) / (tint_[c] + spill * most[c] * by), sure += w;
     }
     light /= sure;
     auto raise = [&](int16_t &v, uint8_t code, int c) {
+        if (early_) {
+            const float least = here_[c][163], is = light * tint_[c] < least / 2 ? most[c] : (std::max)(light * tint_[c], least);  // under half: a coloured light
+            v = (int16_t)(std::min)(v + blown(code) * (is - v), (float)kMostLight);
+            return;
+        }
         if (const float more = light * tint_[c] - v; more > 0) v = (int16_t)(std::min)(v + blown(code) * more, (float)kMostLight);
     };
     raise(up[0], upper[0], 0), raise(up[1], upper[1], 1), raise(low[0], lower[0], 2), raise(low[1], lower[1], 0);
@@ -690,7 +706,7 @@ void Processor::merge(const uint8_t *bayer, int from, int to) {
             for (int x = 0; x < w; x += 2) {
                 const int most = (std::max)((std::max)(upper[x], upper[x + 1]), (std::max)(lower[x], lower[x + 1]));
                 if (most > 240) rebuild(upper + x, lower + x, c[0] + x, c[1] + x);
-                else if (learn && most > 200) tints_[0] += (c[0][x] + c[1][x + 1]) / 2.0, tints_[1] += c[0][x + 1], tints_[2] += c[1][x], tinted_++;
+                else if (learn && (early_ ? most > 135 && most < 163 : most > 200)) tints_[0] += (c[0][x] + c[1][x + 1]) / 2.0, tints_[1] += c[0][x + 1], tints_[2] += c[1][x], tinted_++;
             }
         }
         if (k && learn) for (int x = 0; x < w; x += 2) {
@@ -1540,7 +1556,7 @@ void Processor::begin(Format f, uint8_t *out, bool bottomUp, uint64_t id) {
         changed = mapChanged_;
     }
     if (turn_) beginMerge(id);
-    else toneTop_ = brightest_ = 1, tone_.clear(), based_ = false;
+    else toneTop_ = brightest_ = 1, tone_.clear(), based_ = false, begun_ = true;
     if (!t_.autoLevels) blackAt_ = t_.black, whiteAt_ = t_.white;
     else level(t_.lut, t_.tone, blackAt_, whiteAt_, levelled_);
     f_ = f, out_ = out, bottomUp_ = bottomUp;
@@ -1636,7 +1652,7 @@ bool Processor::rows(const uint8_t *bayer, int ready) {
         if (merged_ == h && turn_ == Camera::kShort && pairs_ && !blackKnown_ && darks_ <= 500) blackKnown_ = 1;  // nothing dark to learn from, or to spoil
         if (merged_ == h && darks_ > 500) {
             const float part = turn_ == Camera::kShort ? 1.0f / (std::min)(++blackKnown_, 10) : 0.1f;
-            for (int r = 0; r < 2; r++) for (int c = 0; c < 2; c++) black_[r][c] = (std::min)((std::max)(black_[r][c] + part * darker_[r][c] / darks_, -512.0f), 512.0f);
+            for (int r = 0; r < 2; r++) for (int c = 0; c < 2; c++) black_[r][c] = (std::min)((std::max)(black_[r][c] + part * darker_[r][c] / darks_, -2048.0f), 2048.0f);  // blue at 100 fps: 1200 (30 December)
             darks_ = 0;
         }
         bayer = both_.data();
@@ -1690,10 +1706,11 @@ void Processor::sharpen(int y, uint16_t *out) const {
         };
         add(four(1, 0), t.tap[0]), add(four(1, 1), t.tap[1]);
         if (t.sharpen == 2) add(four(2, 0), t.tap[2]), add(four(2, 1), t.tap[3]);
-        const __m128i s = _mm_min_epi16(_mm_max_epi16(_mm_packs_epi32(_mm_srai_epi32(lo, 13), _mm_srai_epi32(hi, 13)), least), most);
+        __m128i s = _mm_min_epi16(_mm_max_epi16(_mm_packs_epi32(_mm_srai_epi32(lo, 13), _mm_srai_epi32(hi, 13)), least), most);
+        if (onlySharpening) s = _mm_adds_epi16(s, s), s = _mm_adds_epi16(s, s);
         const __m128i more = _mm_max_epi16(s, _mm_setzero_si128()), less = _mm_sub_epi16(more, s);
         for (int k = 0; k < 3; k++) {
-            const __m128i v = _mm_subs_epu16(_mm_adds_epu16(load8(in + k * w + x), more), less);
+            const __m128i v = _mm_subs_epu16(_mm_adds_epu16(onlySharpening ? _mm_set1_epi16(32640) : load8(in + k * w + x), more), less);
             _mm_storeu_si128((__m128i *)(out + k * w + x), _mm_sub_epi16(_mm_adds_epu16(v, _mm_set1_epi16(255)), _mm_set1_epi16(255)));  // at most code 255, so that the dither has room
         }
     }

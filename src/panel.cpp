@@ -84,23 +84,57 @@ const Row kRows[] = {
     {kTabSound, &Settings::micCutoff, L"Cuts below", kSlider, nullptr, false},
 };
 const int kNumRows = sizeof kRows / sizeof kRows[0];
-// What a setting does to the delay, shown while the mouse rests on it. Measured.
+// What each setting does, shown while the mouse rests on it. Short: the guide has the rest. The delays were measured.
 const struct { int Settings::*p; const wchar_t *text; } kTips[] = {
-    {&Settings::lowLatency, L"The newest picture possible: exposures of at most 2 ms, no noise filter. High frame rates also help: a picture takes one frame to arrive."},
-    {&Settings::autoExposure, L"In dim light it chooses long exposures. Half of the exposure counts as delay."},
-    {&Settings::exposure, L"Half of the exposure counts as delay: 16 ms of exposure make the picture 8 ms older."},
-    {&Settings::gain, L"No delay. More gain allows a shorter exposure."},
-    {&Settings::hdr, L"No measurable delay."},
-    {&Settings::demosaic, L"Less than 0.1 ms of delay."},
-    {&Settings::sharpen, L"Less than 0.1 ms of delay. It works on the finished picture, on brightness only, so colours stay as they are. It makes grain sharper too: use it with the noise filter."},
-    {&Settings::sharpLimit, L"The most a pixel may change. Lower: no bright or dark lines along edges."},
-    {&Settings::denoise, L"About 0.2 ms of delay: it only looks back, at earlier pictures."},
-    {&Settings::shading, L"No measurable delay."},
-    {&Settings::adjust, L"No measurable delay."},
-    {&Settings::autoLevels, L"No delay. It follows the picture within a second or so. Contrast is raised 2.5 times at most, and grain with it. A picture that already goes from black to white stays as it is."},
-    {&Settings::micClean, L"No delay by itself: Less noise has some."},
-    {&Settings::micNoise, L"Delay: 22 ms for the neural network, 10 ms for the other two, none when off."},
-    {&Settings::micVoice, L"It does not wait. Only very deep sound comes later: 1 ms at 200 Hz, 6 ms at 100 Hz."},
+    {&Settings::lowLatency, L"The newest picture possible, for eye and motion tracking: exposures of at most 2 ms, no noise filter. Darker and grainier in dim light. Leave it off for video calls."},
+    {&Settings::autoExposure, L"Keeps the picture bright enough. In dim light it chooses long exposures; half of the exposure counts as delay.\n\nRecommended: on. Turn it off to set the three sliders yourself; they start from what it had found."},
+    {&Settings::exposure, L"How long the sensor collects light. Longer: brighter with less grain, but moving things blur. Half of it counts as delay: 16 ms make the picture 8 ms older."},
+    {&Settings::gain, L"How much the sensor amplifies its signal. More: brighter, but bright parts blow out sooner. No delay."},
+    {&Settings::lift, L"Brightens the picture afterwards, on the PC, and is kinder to bright parts than Gain. No delay."},
+    {&Settings::keepBright, L"Lamps and windows keep their detail up to twice as far before they turn plain white, for a little less contrast in bright parts.\n\nRecommended: on."},
+    {&Settings::hdr, L"For a window or a lamp in the picture. Every second picture is taken darker, and what is plain white in the bright one comes from the darker one. With automatic exposure it only happens while something is too bright and it helps; meanwhile this is grey. Never over 250 fps. Things that move fast can look a little grainier. No measurable delay.\n\nRecommended: on."},
+    {&Settings::antiFlicker, L"Lamps flicker with the mains, which makes dark bands roll through the picture. This keeps the exposure in step with them: 50 times a second in Europe and most of the world, 60 in the Americas.\n\nRecommended: Automatic."},
+    {&Settings::flickerSoft, L"In dim light, keeping in step with the lamps would cost light. With this on the exposure may be longer, so there is less grain, and the bands that then appear are taken out afterwards.\n\nRecommended: on. Turn it off if you see bands in the dark."},
+    {&Settings::flickerTube, L"For fluorescent tubes above 50 fps, where no exposure is long enough to even out all of their flicker. It learns the rest in each part of the picture, within about a second, and takes it out. Without such light it does nothing.\n\nRecommended: on."},
+    {&Settings::whiteBalance, L"Makes white things white in the light of your room.\n\nRecommended: Automatic. If its colours keep changing, choose Light colour and set what your bulbs are."},
+    {&Settings::kelvin, L"The colour of the light in the room, as printed on bulbs: 2700 K is warm white, 4000 K neutral, 6500 K daylight. For Light colour (Kelvin)."},
+    {&Settings::red, L"How much red is amplified. For Manual; Pick a white spot sets all three for you."},
+    {&Settings::green, L"How much green is amplified. For Manual; Pick a white spot sets all three for you."},
+    {&Settings::blue, L"How much blue is amplified. For Manual; Pick a white spot sets all three for you."},
+    {&Settings::wbSpeed, L"How fast Automatic follows when the light changes. Slower is steadier."},
+    {&Settings::darkFrame, L"Every sensor has faint stripes and specks of its own, which show in dim light. This takes them away. It needs dark frames, taken once for each camera with the lens covered: Capture dark frames. Until then it makes do with bias frames, which the app takes by itself.\n\nRecommended: on."},
+    {&Settings::denoise, L"Removes grain by averaging each point over the last pictures, where nothing moves. Moving things are left out of that, so they stay sharp and leave no trail. About 0.2 ms of delay: it only looks back.\n\nRecommended: on, with Automatic."},
+    {&Settings::denoiseAuto, L"Averages as many pictures as the light calls for: a few in good light, up to 100 in the dark. The slider then shows how strong it is now.\n\nRecommended: on."},
+    {&Settings::denoiseStrength, L"How many pictures are averaged, the same everywhere: 2 to 100. More: less grain, but faint changes come through later. Turn Automatic off to set it."},
+    {&Settings::shading, L"The lens makes the corners a little darker; this brightens them. Calibrate... measures your own lens on an evenly lit white wall. The difference is small. No measurable delay."},
+    {&Settings::shadingStrength, L"How much the corners are brightened. 100 % evens the calibration out completely, but also makes the grain there stronger."},
+    {&Settings::demosaic, L"The sensor sees only one colour per point; the others are worked out from its neighbours. This follows edges while doing so. Less than 0.1 ms of delay.\n\nRecommended: on."},
+    {&Settings::brightness, L"Moves everything up or down by the same amount. If the picture is too dark, try Gamma first: it keeps black black."},
+    {&Settings::contrast, L"More: bright parts brighter and dark parts darker. Black stays black and white stays white. It moves Shadows and Highlights."},
+    {&Settings::pivot, L"The tone that Contrast leaves alone. Higher: a brighter picture."},
+    {&Settings::shadows, L"Brightens or darkens only the dark parts."},
+    {&Settings::gamma, L"Brightens or darkens the middle tones, such as faces. Black and white stay."},
+    {&Settings::highlights, L"Brightens or darkens only the bright parts."},
+    {&Settings::warmth, L"Tints the picture: right is warmer (yellow), left is colder (blue). For wrong colours use White balance instead."},
+    {&Settings::tint, L"Tints the picture: right is greener, left is more magenta. For wrong colours use White balance instead."},
+    {&Settings::saturation, L"How strong the colours are. 0 is black and white."},
+    {&Settings::vibrance, L"Like Saturation, but mostly for pale colours: strong ones hardly change, so they don't blow out."},
+    {&Settings::hue, L"Turns all colours around the colour wheel. For fun, or for a strange lamp."},
+    {&Settings::adjust, L"Everything on this tab except Mirror and Upside down. Turn it off for a moment to compare; the values are kept. No measurable delay."},
+    {&Settings::mirror, L"Left becomes right, as in a mirror. Many video call apps already mirror the picture you see of yourself, but not what others see."},
+    {&Settings::flip, L"For a camera that hangs from the ceiling: turn Mirror on too."},
+    {&Settings::tone, L"How tones are drawn. 0 is the sensor's own flat look with a grey black; 100 is like a Canon or Nikon, with deeper black and bright parts that fade gently to white."},
+    {&Settings::autoLevels, L"Makes the darkest part of the picture black and the brightest white. It follows within a second or so. Contrast is raised 2.5 times at most, and grain with it. A picture that already goes from black to white stays as it is. No delay.\n\nRecommended: on."},
+    {&Settings::blackPoint, L"The level in the camera's picture that becomes black (0): so 26 means that the darkest part was 26 and is now 0. With Automatic levels it shows what was found."},
+    {&Settings::whitePoint, L"The level in the camera's picture that becomes white (255). With Automatic levels it shows what was found."},
+    {&Settings::sharpen, L"Makes edges and fine detail crisper, by brightness only, so colours stay as they are. Wider sharpens coarser detail and brings out less grain; Normal is the finest. It sharpens grain too: use it with the noise filter. Less than 0.1 ms of delay."},
+    {&Settings::sharpness, L"How much LumaSharpen adds. The settings app can show what it adds."},
+    {&Settings::sharpLimit, L"The most LumaSharpen may change a pixel. Lower: no bright or dark lines along edges."},
+    {&Settings::micClean, L"Combines the camera's four microphones into one clear sound, for every app. Off: apps get the four as they are. No delay by itself; Less noise has some.\n\nRecommended: on."},
+    {&Settings::micNoise, L"Neural network is the clearest for voices, but lowers music a little. The other two keep music and held notes. Delay: 22 ms for the neural network, 10 ms for the other two, none when off."},
+    {&Settings::micStrength, L"How much of the noise goes. 25 suits most rooms. Higher: quieter pauses, but soft sounds and ends of words get thin."},
+    {&Settings::micVoice, L"Removes rumble below the voice, such as traffic and knocks on the table. It does not wait: only very deep sound comes later, 1 ms at 200 Hz, 6 ms at 100 Hz.\n\nRecommended: on for talking, off for music."},
+    {&Settings::micCutoff, L"Sound deeper than this is removed. 100 Hz suits most voices; higher makes deep voices thin."},
 };
 enum { ID_CTRL = 1000, ID_VALUE = 1100, ID_DEFAULTS = 1200, ID_CALIBRATE, ID_STATUS, ID_TABS, ID_RESET, ID_CURVE, ID_LESS = 1300, ID_MORE = 1400, TIMER_WATCH = 1 };
 int Settings::*const kAdjustments[] = {&Settings::adjust, &Settings::brightness, &Settings::contrast, &Settings::pivot, &Settings::shadows, &Settings::gamma,
@@ -288,6 +322,7 @@ void Panel::create(HWND dlg, bool window) {
         it.pszText = (LPWSTR)kTabNames[t];
         TabCtrl_InsertItem(tabs_, t, &it);
     }
+    for (HWND &t : tips_) t = theme::tips(dlg);
     int y = kTop, x = 0, tab = -1, calY = kTop;  // x: column offset
     for (int i = 0; i < kNumRows; i++, y += 13) {
         const Row &r = kRows[i];
@@ -317,7 +352,6 @@ void Panel::create(HWND dlg, bool window) {
         SendMessageW(tb, TBM_SETRANGEMAX, TRUE, hi);
         SendMessageW(tb, TBM_SETPAGESIZE, 0, (hi - lo) / 16 > 1 ? (hi - lo) / 16 : 1);
         SetWindowSubclass(tb, sliderProc, 2, (Settings().*r.p + u / 2) / u);
-        if (std::none_of(std::begin(kTips), std::end(kTips), [&](const auto &t) { return t.p == r.p; })) theme::tip(tb, L"Double click or right click: back to the default");
         add(dlg, r.tab, L"STATIC", L"", SS_RIGHT, x + 200, y + 1, 32, 10, ID_VALUE + i);
         if (r.p == &Settings::shadingStrength) y += 17;  // Calibrate... is under it
     }
@@ -329,8 +363,21 @@ void Panel::create(HWND dlg, bool window) {
     add(dlg, kAllOwnTabs, L"BUTTON", L"Defaults", BS_PUSHBUTTON | WS_TABSTOP, 7, height - 22, 60, 14, ID_DEFAULTS);
     if (window) add(dlg, kAllOwnTabs, L"BUTTON", L"Close", BS_DEFPUSHBUTTON | WS_TABSTOP, width - 67, height - 22, 60, 14, IDCANCEL);
     SetWindowPos(tabs_, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);  // the pages' controls draw over it
-    for (int i = 0; i < kNumRows; i++)
-        for (const auto &t : kTips) if (t.p == kRows[i].p) theme::tip(GetDlgItem(dlg, ID_CTRL + i), t.text);
+    for (int i = 0; i < kNumRows; i++) {
+        const Row &r = kRows[i];
+        HWND c = GetDlgItem(dlg, ID_CTRL + i);
+        for (const auto &t : kTips)
+            if (t.p == r.p) {
+                const std::wstring text = std::wstring(t.text) + (r.kind == kSlider ? L"\n\nDouble click or right click: back to the default." : L"");
+                theme::tip(tips_[r.tab], c, text.c_str());
+                for (HWND under : {tabs_, dlg}) {  // the mouse goes through labels, and controls that are off, to what is behind them
+                    RECT at, left = {0, 0, 63, 0};
+                    GetWindowRect(c, &at), MapWindowPoints(nullptr, under, (POINT *)&at, 2), MapDialogRect(dlg, &left);
+                    if (r.kind != kCheck) at.left -= left.right;
+                    theme::tip(tips_[r.tab], under, text.c_str(), &at);
+                }
+            }
+    }
     s_ = settings();
     show(dlg);
     select(0);
@@ -363,13 +410,14 @@ void Panel::warn(int tab, bool on) { theme::warn(tabs_, tab, on); }
 void Panel::select(int tab) {
     tab_ = tab;
     TabCtrl_SetCurSel(tabs_, tab);
+    for (int t = 0; t < kOwnTabs; t++) SendMessageW(tips_[t], TTM_ACTIVATE, t == tab, 0);
     for (auto &c : ctl_) ShowWindow(c.first, c.second == tab || (c.second == kAllOwnTabs && tab < kOwnTabs) ? SW_SHOWNA : SW_HIDE);
 }
 
 void Panel::setCamera(HWND dlg, const std::wstring &camera) {
     if (camera == camera_) return;
     if (pending_) pending_ = 0, setCalibration(kCalIdle, camera_);
-    camera_ = camera, haveLive_ = false, black_ = white_ = strength_ = 0;
+    camera_ = camera, haveLive_ = idle_ = false, black_ = white_ = strength_ = 0;
     if (!dlg) return;
     s_ = settings();
     SetDlgItemTextW(dlg, ID_STATUS, ownShading(camera_) ? L"Calibrated" : L"Built-in calibration");
@@ -409,12 +457,17 @@ void Panel::update(HWND dlg) {  // value labels and which controls apply
     for (int i = 0; i < kNumRows; i++) {
         const Row &r = kRows[i];
         const BOOL on = enabled(s_, r.p) && (!locked_ || r.tab == kTabSound);
+        if (r.p == &Settings::hdr) theme::idle(GetDlgItem(dlg, ID_CTRL + i), idle_);
         EnableWindow(GetDlgItem(dlg, ID_CTRL + i), on);
         if (r.kind != kSlider) continue;
         EnableWindow(GetDlgItem(dlg, ID_LESS + i), on), EnableWindow(GetDlgItem(dlg, ID_MORE + i), on);
         int x = s_.*r.p, u = unit(r.p);
         liveValue(r.p, x);
         HWND c = GetDlgItem(dlg, ID_CTRL + i);
+        if (r.p == &Settings::exposure) {  // longer ones change nothing in this mode; what is set is kept for the others
+            x = (std::min)(x, mostLines_);
+            if (SendMessageW(c, TBM_GETRANGEMAX, 0, 0) != mostLines_) SendMessageW(c, TBM_SETRANGEMAX, TRUE, mostLines_);
+        }
         if ((int)SendMessageW(c, TBM_GETPOS, 0, 0) != (x + u / 2) / u) SendMessageW(c, TBM_SETPOS, TRUE, (x + u / 2) / u);
         wchar_t v[16];
         if (r.p == &Settings::sharpLimit) swprintf_s(v, L"0.%03d", x);
@@ -527,9 +580,13 @@ void Panel::levels(HWND dlg, int black, int white) {
     if (s_.autoLevels) update(dlg);
 }
 
-void Panel::live(HWND dlg, const Camera::Live &l) {
-    if (haveLive_ && !memcmp(&l, &live_, sizeof l)) return;
-    live_ = l, haveLive_ = true;
+void Panel::live(HWND dlg, const Camera::Live &l, int mostLines) {
+    const ULONGLONG now = GetTickCount64();
+    if (!haveLive_ || l.turn != Camera::kNoTurn || mostLines != mostLines_) turned_ = now;
+    const bool idle = s_.hdr && now - turned_ > 1500;
+    if (haveLive_ && idle == idle_ && mostLines == mostLines_ && l.exposure == live_.exposure && l.gain == live_.gain && l.lift == live_.lift &&
+        l.red == live_.red && l.green == live_.green && l.blue == live_.blue) return;
+    live_ = l, mostLines_ = mostLines, idle_ = idle, haveLive_ = true;
     update(dlg);
 }
 

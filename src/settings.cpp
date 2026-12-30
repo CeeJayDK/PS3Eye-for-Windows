@@ -180,7 +180,9 @@ static const uint32_t kDarkMagic = 0x4B445350;  // "PSDK"
 static const wchar_t kDarkName[] = L"\\dark5-", kBiasName[] = L"\\bias5-";
 
 // The fast modes got another reference current on 26 December (kFastCurrent), and with it another pattern: "b".
+int darkRate(int w, int fps) { return w == 640 && fps == 40 ? 50 : fps; }
 static std::wstring darkName(const std::wstring &camera, int w, int fps, bool bias) {
+    fps = darkRate(w, fps);
     return (bias ? kBiasName : kDarkName) + camera + L"-" + std::to_wstring(w) + L"-" + std::to_wstring(fps) + (fps >= (w == 640 ? 90 : 225) ? L"b.bin" : L".bin");
 }
 static std::wstring darkFile(const std::wstring &camera, int w, int fps, bool bias) {
@@ -197,7 +199,7 @@ static bool loadMap(const std::wstring &camera, int w, int fps, bool bias, DarkM
     DWORD got = 0;
     const int h = w * 3 / 4, n = w * h;
     bool ok = ReadFile(f, &hd, sizeof hd, &got, nullptr) && got == sizeof hd && hd.magic == kDarkMagic &&
-              (int)hd.w == w && (int)hd.h == h && (int)hd.fps == fps && (!hd.lines || (hd.lines >= (uint32_t)h && hd.lines <= 1024));  // untrusted: everything checked
+              (int)hd.w == w && (int)hd.h == h && (int)hd.fps == darkRate(w, fps) && (!hd.lines || (hd.lines >= (uint32_t)h && hd.lines <= 1024));  // untrusted: everything checked
     if (ok) {
         const DWORD sb = hd.lines * w * 2;
         m.fixed.resize(n), m.sliding.resize(sb / 2);
@@ -210,7 +212,16 @@ static bool loadMap(const std::wstring &camera, int w, int fps, bool bias, DarkM
     return ok;
 }
 
-bool loadDark(const std::wstring &camera, int w, int fps, DarkMaps &m) { return loadMap(camera, w, fps, false, m) || loadMap(camera, w, fps, true, m); }
+// Dark frames captured before 28 December can have a wrong black level at 375 fps (9 or 14 instead of 18), which made the picture blue.
+// Their pattern is right, and at 300 fps black is the same within a code (measured 30 December).
+bool loadDark(const std::wstring &camera, int w, int fps, DarkMaps &m) {
+    auto fits = [](const DarkMaps &d) { return std::all_of(d.black[0], d.black[0] + 4, darkFits); };
+    if (loadMap(camera, w, fps, false, m)) {
+        if (fits(m)) return true;
+        if (DarkMaps o; w == 320 && fps == 375 && loadMap(camera, 320, 300, false, o) && fits(o)) { memcpy(m.black, o.black, sizeof m.black); return true; }
+    }
+    return loadMap(camera, w, fps, true, m);
+}
 
 // Writes a file in the dark folder, and once installed also its shared copy (best effort).
 static bool putDark(const std::wstring &name, const std::vector<std::pair<const void *, size_t>> &parts) {
@@ -284,7 +295,7 @@ int darkCount(const std::wstring &camera, bool bias) {
     HANDLE h = FindFirstFileW((dir + (bias ? kBiasName : kDarkName) + camera + L"-*.bin").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return 0;
     int n = 0;
-    do n += !wcsstr(fd.cFileName, L"-640-90.bin") && !wcsstr(fd.cFileName, L"-320-225.bin");  // not used any more, see darkName
+    do n += !wcsstr(fd.cFileName, L"-640-90.bin") && !wcsstr(fd.cFileName, L"-640-40.bin") && !wcsstr(fd.cFileName, L"-320-225.bin");  // not used any more, see darkName
     while (FindNextFileW(h, &fd));
     FindClose(h);
     return n;
@@ -372,9 +383,9 @@ Kept keptFor(const std::wstring &camera) {
     Kept k;
     unsigned long long when;
     const auto in = [](double v, double lo, double hi) { return v >= lo && v <= hi; };  // untrusted; false for what isn't a number
-    if (swscanf_s(keptText(camera).c_str(), L"%llu %lf %lf %lf %d %lf %lf %lf %lf %lf %lf", &when, &k.light, &k.extra, &k.most, &k.less, &k.red, &k.green, &k.blue, &k.black, &k.white, &k.room) != 11 ||
+    if (swscanf_s(keptText(camera).c_str(), L"%llu %lf %lf %lf %d %lf %lf %lf %lf %lf %lf %lf", &when, &k.light, &k.extra, &k.most, &k.less, &k.red, &k.green, &k.blue, &k.black, &k.white, &k.room, &k.top) < 11 ||  // before 1.1.47 without the last
         !in(k.light, 0, 100) || !in(k.extra, 1, 4) || !in(k.most, 0, 100) || !in(k.less, 0, 8) || !in(k.red, 0, 1024) || !in(k.green, 0, 1024) || !in(k.blue, 0, 1024) ||
-        !in(k.black, 0, 120) || !in(k.white, 135, 255) || !in(k.room, -1, 1)) return Kept();
+        !in(k.black, 0, 120) || !in(k.white, 135, 255) || !in(k.room, -1, 1) || !in(k.top, 1, 8)) return Kept();
     return k;
 }
 
@@ -383,7 +394,7 @@ void keep(const std::wstring &camera, const Kept &k) {
     wchar_t v[200];
     FILETIME t;
     GetSystemTimeAsFileTime(&t);
-    swprintf_s(v, L"%llu %.4g %.3g %.4g %d %.4g %.4g %.4g %.3g %.4g %.3g", (unsigned long long)t.dwHighDateTime << 32 | t.dwLowDateTime, k.light, k.extra, k.most, k.less, k.red, k.green, k.blue, k.black, k.white, k.room);
+    swprintf_s(v, L"%llu %.4g %.3g %.4g %d %.4g %.4g %.4g %.3g %.4g %.3g %.3g", (unsigned long long)t.dwHighDateTime << 32 | t.dwLowDateTime, k.light, k.extra, k.most, k.less, k.red, k.green, k.blue, k.black, k.white, k.room, k.top);
     if (const std::wstring was = keptText(camera); was.size() > 20 && !wcscmp(was.c_str() + was.find(L' '), wcschr(v, L' '))) return;  // each write wakes all that watch the settings
     store((L"last " + camera).c_str(), REG_SZ, v, (DWORD)(wcslen(v) + 1) * sizeof *v);
     std::lock_guard<std::mutex> lk(foundLock);

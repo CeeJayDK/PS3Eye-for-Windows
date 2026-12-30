@@ -26,7 +26,9 @@ static const Mode kModes[] = {  // first one is the default
     {320, 187}, {320, 150}, {320, 125}, {320, 100}, {320, 90}, {320, 75}, {320, 60}, {320, 30}, {640, 90}, {640, 33}, {320, 225},
     {640, 120}, {640, 100}, {320, 375}, {320, 300}, {320, 250},
     // 16:9, the middle of the same picture: the sensor is no faster with fewer rows, but it is ready 60 of its 510 rows earlier.
-    {640, 60, 360}, {640, 75, 360}, {640, 50, 360}, {640, 30, 360}, {640, 90, 360}, {640, 100, 360}, {640, 120, 360}};
+    {640, 60, 360}, {640, 75, 360}, {640, 50, 360}, {640, 30, 360}, {640, 90, 360}, {640, 100, 360}, {640, 120, 360},
+    // 16:10 (30 December). New modes go at the end: programs remember a mode by its place in the list.
+    {640, 60, 400}, {640, 75, 400}, {640, 50, 400}, {640, 30, 400}, {640, 90, 400}, {640, 100, 400}, {640, 120, 400}};
 static const int kNumModes = sizeof kModes / sizeof kModes[0];
 
 // Each mode in each format: RGB24 first (what older apps take by default); Chromium prefers I420.
@@ -98,7 +100,7 @@ public:
             return -1;
         auto *v = (VIDEOINFOHEADER *)mt->Format();
         int w = v->bmiHeader.biWidth, h = v->bmiHeader.biHeight;
-        if (!((w == 640 && (abs(h) == 480 || abs(h) == 360)) || (w == 320 && abs(h) == 240))) return -1;
+        if (!((w == 640 && (abs(h) == 480 || abs(h) == 400 || abs(h) == 360)) || (w == 320 && abs(h) == 240))) return -1;
         for (int f = 0; f < 3; f++)
             if (*mt->Subtype() == *kSubtypes[f] && v->bmiHeader.biCompression == kCompression[f] &&
                 v->bmiHeader.biBitCount == kBits[f] && (f == 0 || h > 0))  // YUV is always top-down
@@ -219,13 +221,18 @@ public:
                 // Process rows while the frame arrives, so it is ready just after its last row.
                 {
                     const ps3eye::Camera::Live now = sh_.cam.live();
-                    sh_.proc.setLift(now.total()), sh_.proc.setExposure(now.lines, now.turn, now.light, now.own, now.redTimes, now.blueTimes);
+                    sh_.proc.setLift(now.total()), sh_.proc.setExposure(now.lines, now.turn, now.light, now.own, now.redTimes, now.blueTimes, now.asked());
                 }
                 sh_.proc.begin(format_, p, bottomUp_, id);
                 int64_t qpc = 0;
                 int r = 0;
                 while (!sh_.proc.shown() && (r = sh_.cam.waitRows(id, r + 1, &qpc, 100)) >= 0) sh_.proc.rows(bayer, r);
                 if (r < 0) { s->Release(); continue; }  // dropped by the camera, or it stalled
+                auto rest = [&] {
+                    while (r >= 0 && r < h_ && (r = sh_.cam.waitRows(id, r + 1, nullptr, 100)) >= 0) sh_.proc.rows(bayer, r);  // for the noise filter
+                    if (r == h_) tasks_.frame(bayer, w_, h_, sh_.fps, &sh_.cam);  // the camera keeps lending this frame until the next beginFrame
+                };
+                if (sh_.proc.half()) { s->Release(); rest(); continue; }
                 if (!qpc) { LARGE_INTEGER q; QueryPerformanceCounter(&q); qpc = q.QuadPart; }  // 16:9: rows are still to come
                 s->SetActualDataLength(bytes_);
                 s->SetSyncPoint(TRUE);
@@ -244,8 +251,7 @@ public:
                 }
                 HRESULT hr = Deliver(s);
                 s->Release();
-                while (r >= 0 && r < h_ && (r = sh_.cam.waitRows(id, r + 1, nullptr, 100)) >= 0) sh_.proc.rows(bayer, r);  // for the noise filter
-                if (r == h_) tasks_.frame(bayer, w_, h_, sh_.fps, &sh_.cam);  // the camera keeps lending this frame until the next beginFrame
+                rest();
                 if (hr != S_OK) return S_OK;  // downstream refused; wait for the next command
             }
             if (com == CMD_RUN || com == CMD_PAUSE) Reply(NOERROR);

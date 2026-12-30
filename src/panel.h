@@ -44,7 +44,7 @@ public:
     void revert(const Settings &s) { saveSettings(s, camera_); }
     // What the camera uses now (settings app only). Sliders that automatic mode controls show it, and switching
     // automatic off keeps it as the manual value.
-    void live(HWND dlg, const Camera::Live &l);
+    void live(HWND dlg, const Camera::Live &l, int mostLines);  // mostLines: the longest exposure in this mode
     void levels(HWND dlg, int black, int white);  // likewise what Settings::autoLevels found
     void strength(HWND dlg, int v);  // and how strong the automatic noise filter is; 0: not known
     void scope(HWND dlg, const Scope &s);  // the picture now, behind the curve on the Picture tab (settings app only)
@@ -70,12 +70,15 @@ private:
     Camera::Live live_ = {};
     Scope scope_;
     bool haveLive_ = false;
+    int mostLines_ = 508;
+    ULONGLONG turned_ = 0;  // when two exposures last took turns, or a mode or camera was new
+    bool idle_ = false;     // they are on, but haven't for a while
     int black_ = 0, white_ = 0;  // 0 and 0: not known
     int strength_ = 0;
     bool liveValue(int Settings::*p, int &v) const;
     void select(int tab);
     std::vector<std::pair<HWND, int>> ctl_;  // every control and its tab (-1: all of the panel's own tabs)
-    HWND tabs_ = nullptr;
+    HWND tabs_ = nullptr, tips_[5] = {};  // tips_: each own tab's hover texts
     int tab_ = 0;
     bool locked_ = false, stacked_;
 };

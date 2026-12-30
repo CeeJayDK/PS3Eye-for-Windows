@@ -1,5 +1,6 @@
 #Requires -Version 7.0
 # Draws the app's icon, the PS3 Eye from the front: ps3eye.ico (16 to 256 pixels) and ps3eye-256.png, next to this script by default.
+# Also the picture at the left of the setup's first and last page, for five display scalings: setup-100.bmp to setup-300.bmp.
 param([string]$Directory = $PSScriptRoot)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
@@ -151,3 +152,17 @@ foreach ($p in $pngs) { $w.Write($p) }
 [IO.File]::WriteAllBytes((Join-Path $Directory 'ps3eye-256.png'),$pngs[-1])
 $w.Dispose()
 $buf.Dispose()
+foreach ($percent in 100,125,150,200,300) {
+    $k = $percent/100
+    $n = [int](128*$k)
+    $eye = [System.Drawing.Bitmap]::new($n,$n)
+    $bits = $eye.LockBits([System.Drawing.Rectangle]::new(0,0,$n,$n),'WriteOnly','Format32bppArgb')
+    [Runtime.InteropServices.Marshal]::Copy([EyeFront]::Render($n),0,$bits.Scan0,($n*$n*4))
+    $eye.UnlockBits($bits)
+    $pic = [System.Drawing.Bitmap]::new([int](164*$k),[int](314*$k),'Format24bppRgb')
+    $g = [System.Drawing.Graphics]::FromImage($pic)
+    $g.Clear([System.Drawing.Color]::FromArgb(66,71,79))
+    $g.DrawImageUnscaled($eye,[int](18*$k),[int](84*$k))
+    $pic.Save((Join-Path $Directory "setup-$percent.bmp"),[System.Drawing.Imaging.ImageFormat]::Bmp)
+    $g.Dispose(); $pic.Dispose(); $eye.Dispose()
+}

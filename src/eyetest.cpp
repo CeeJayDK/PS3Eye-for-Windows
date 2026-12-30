@@ -29,6 +29,12 @@
 
 using ps3eye::Format;
 
+// The defaults without LumaSharpen, which has a test of its own: the other tests look at single pixels.
+struct Plain : ps3eye::Settings {
+    Plain() { sharpen = 0; }
+    Plain(const ps3eye::Settings &s) : Settings(s) {}
+};
+
 // Which camera is which, by made-up sensors: their frames in a folder of their own, the registry in a key of its own.
 static void whoTest() {
     using namespace ps3eye;
@@ -61,6 +67,7 @@ static void whoTest() {
     auto save = [&](int k, const wchar_t *name, bool bias) {
         DarkMaps m;
         m.camera = name, m.w = 640, m.h = 480, m.fps = 60, m.bias = bias;
+        std::fill_n(m.black[0], 4, (int16_t)1168);
         for (float v : sensor[k]) m.fixed.push_back((int16_t)v);
         CHECK(saveDark(m));
     };
@@ -76,6 +83,15 @@ static void whoTest() {
     CHECK(whoseSpecks(film(2), fresh) == fresh && whoseSpecks(film(2), L"port_c") == L"port_c");  // it keeps its name until its specks are known
     save(2, fresh.c_str(), true), save(0, L"port_d", false);  // and one camera under two names
     CHECK(whoseSpecks(film(2), L"port_b") == fresh && whoseSpecks(film(0), L"port_d") == L"port_d" && whoseSpecks(film(0), L"port_a") == L"port_a");
+    {   // a wrong black level at 375 fps: the one of 300 fps is used
+        DarkMaps m;
+        m.camera = L"port_f", m.w = 320, m.h = 240, m.fixed.assign(320 * 240, 7);
+        for (int fps : {300, 375}) {
+            m.fps = fps, std::fill_n(m.black[0], 4, (int16_t)(fps == 300 ? 1150 : 560));
+            CHECK(saveDark(m));
+        }
+        CHECK(loadDark(L"port_f", 320, 375, m) && m.fps == 375 && m.black[0][3] == 1150 && m.fixed[9] == 7);
+    }
     // The rows that never see light: the camera's own pattern, columns that all cameras share, and noise; 24 frames of it.
     auto rows = [&](int k) {
         std::vector<float> v(640 * 7);
@@ -94,7 +110,7 @@ static void whoTest() {
         std::atomic<int> failed{0}, torn{0}, busy{2};
         auto writer = [&](int16_t v) {
             DarkMaps m;
-            m.camera = L"port_e", m.w = 640, m.h = 480, m.fps = 60, m.fixed.assign(640 * 480, v);
+            m.camera = L"port_e", m.w = 640, m.h = 480, m.fps = 60, m.fixed.assign(640 * 480, v), std::fill_n(m.black[0], 4, (int16_t)1168);
             for (int i = 0; i < 40; i++) failed += !saveDark(m);
             busy--;
         };
@@ -148,7 +164,7 @@ static void whoTest() {
     CHECK(entryFor({3}, 1) == 0 && entryFor({3}, 2) == -1 && entryFor({1, 3}, 2) == 1 && entryFor({5, 2, 3}, 1) == 2 && entryFor({7, 4}, 2) == 0);
     {  // a camera goes on where it was when it was last used, in another mode too, and each has its own
         using namespace ps3eye;
-        Settings s;
+        Plain s;
         s.autoExposure = 1, s.hdr = 0, s.antiFlicker = kFlickerOff, s.whiteBalance = kWbAuto, s.lowLatency = 0;
         for (const wchar_t *c : {L"kept_a", L"kept_b"}) saveSettings(s, c);
         const Kept none = keptFor(L"kept_a");
@@ -181,6 +197,11 @@ static void whoTest() {
             RegSetValueExW(k, L"last kept_c", 0, REG_SZ, (const BYTE *)bad, (DWORD)(wcslen(bad) + 1) * 2);
             const Kept c = keptFor(L"kept_c");
             CHECK(c.less <= 8 && c.white >= 135 && c.light == c.light);
+        }
+        for (const wchar_t *good : {L"1 0.02 1 0.1 4 90 128 300 20 200 0.1", L"1 0.02 1 0.1 4 90 128 300 20 200 0.1 2.5"}) {  // before 1.1.47, and since
+            RegSetValueExW(k, L"last kept_d", 0, REG_SZ, (const BYTE *)good, (DWORD)(wcslen(good) + 1) * 2);
+            const Kept d = keptFor(L"kept_d");
+            CHECK(d.light == 0.02 && d.top == (wcslen(good) > 37 ? 2.5 : 1));
         }
         RegCloseKey(k);
     }
@@ -345,7 +366,7 @@ static void selfTest() {
         using namespace ps3eye;
         Camera cam;
         AutoControl ac;
-        Settings s;
+        Plain s;
         s.autoExposure = s.hdr = 1, s.antiFlicker = kFlickerOff, s.whiteBalance = kWbManual, s.lowLatency = 0;
         std::vector<uint8_t> f(640 * 480);
         int changes = 0, turns = 0, first = -1;
@@ -384,7 +405,7 @@ static void selfTest() {
         using namespace ps3eye;
         Camera cam;
         AutoControl ac;
-        Settings s;
+        Plain s;
         s.autoExposure = s.hdr = 1, s.antiFlicker = kFlickerOff, s.whiteBalance = kWbManual, s.lowLatency = 0;
         std::vector<uint8_t> f(640 * 480);
         int off = 0, least = 508;
@@ -407,11 +428,116 @@ static void selfTest() {
         printf("a dark object before a sunlit window: one exposure in %d of 1499 frames, at least %d lines, object at %.0f, steps of up to %.1f %%\n", off, least, dark, 100 * jump);
         CHECK(!off && dark > 60 && jump < 0.03);
     }
+    for (int kind : {0, 1, 2, 3}) {  // two exposures at 20 fps, where the long one is much too long: not for a lamp in lit surroundings, but for a window; and at 60 and 25 fps for the lamp too
+        using namespace ps3eye;
+        Camera cam;
+        AutoControl ac;
+        Plain s;
+        s.autoExposure = s.hdr = 1, s.antiFlicker = kFlickerOff, s.whiteBalance = kWbManual, s.lowLatency = 0;
+        const int fps = kind == 2 ? 60 : kind == 3 ? 25 : 20;
+        std::vector<uint8_t> f(640 * 480);
+        int changes = 0, turns = 0;
+        for (int i = 0; i < 1200; i++) {
+            const Camera::AutoValues v = ac.sent();
+            const double gain = v.lines < 0 ? 1 : gainOf((v.gain >> 4 & 1) * 16 + (v.gain >> 5 & 1) * 16 + (v.gain & 15)), all = v.lines < 0 ? 255 : v.lines * gain;
+            Camera::Live l = {v.lines, v.lines < 0 ? 0 : stepOf(gain), 128, 128, 128, v.lift};
+            if (v.less) l.turn = i & 1 ? Camera::kShort : Camera::kLong, l.light = (float)(i & 1 ? 1.0 / v.less : (std::max)(1.0, 508 / all));
+            for (int y = 0; y < 480; y += 8) for (int x = 0; x < 640; x++) {  // what rawStats looks at
+                const double r2 = (x - 320.0) * (x - 320) + (y - 200.0) * (y - 200), lit = kind == 1 ? (y < 160 ? 0.5 * pow(8, x / 640.0) : 0.1 + 0.2 * x / 640) : 0.15 + 0.2 * x / 640 + 3000 / (r2 + 200);
+                const double q = Processor::blackIn / 64.0 + lit * all * l.light * 60 / fps / (kind == 1 ? 6 : 2);
+                f[y * 640 + x] = f[(y + 1) * 640 + x] = q >= 256 ? 255 : (uint8_t)lround(Camera::encodedAt(q));
+            }
+            ac.frame(f.data(), 640, 480, fps, cam, s, &l);
+            if (i > 900) changes += memcmp(&v, &ac.sent(), sizeof v) != 0, turns += v.less > 0;
+        }
+        printf("two exposures at %d fps, %s: in %d of 299 frames, %d changes, %d lines\n", fps, kind == 1 ? "a window" : "a lamp", turns, changes, ac.sent().lines);
+        CHECK(turns == (kind ? 299 : 0) && !changes);
+    }
+    for (double base : {0.07, 0.085, 0.1}) {  // at 120 fps some pixels burn out below white: two exposures must not go on and off for ever
+        using namespace ps3eye;
+        Camera cam;
+        AutoControl ac;
+        Plain s;
+        s.autoExposure = s.hdr = 1, s.antiFlicker = kFlickerOff, s.whiteBalance = kWbManual, s.lowLatency = 0;
+        std::vector<uint8_t> f(640 * 480);
+        int switches = 0;
+        for (int i = 0; i < 900; i++) {
+            const Camera::AutoValues v = ac.sent();
+            const double gain = v.lines < 0 ? 1 : gainOf((v.gain >> 4 & 1) * 16 + (v.gain >> 5 & 1) * 16 + (v.gain & 15)), all = v.lines < 0 ? 255 : v.lines * gain, full = 0.7 * 256;
+            Camera::Live l = {v.lines, v.lines < 0 ? 0 : stepOf(gain), 128, 128, 128, v.lift};
+            if (v.less) l.turn = i & 1 ? Camera::kShort : Camera::kLong, l.light = (float)(i & 1 ? 1.0 / v.less : (std::max)(1.0, 508 / all));
+            for (int y = 0; y < 480; y += 8) for (int x = 0; x < 640; x++) {
+                const double q = Processor::blackIn / 64.0 + (x < 40 ? full * 12 * base / 508 : base * (0.5 + x / 1280.0)) * all * l.light;
+                f[y * 640 + x] = f[(y + 1) * 640 + x] = q >= full ? 255 : (uint8_t)lround(Camera::encodedAt(q));
+            }
+            ac.frame(f.data(), 640, 480, 120, cam, s, &l);
+            if (i > 350) switches += !v.less != !ac.sent().less;
+        }
+        printf("two exposures at 120 fps, light %.3f: %d switches\n", base, switches);
+        CHECK(switches <= 1);
+    }
+    {  // the darker of two exposures has its black a little too high, and some of the longer ones are dropped: the exposure must not follow the darker one
+        using namespace ps3eye;
+        Camera cam;
+        AutoControl ac;
+        Plain s;
+        s.autoExposure = s.hdr = 1, s.antiFlicker = kFlickerOff, s.whiteBalance = kWbManual, s.lowLatency = 0;
+        std::vector<uint8_t> f(640 * 480);
+        double low = 1e9, high = 0;
+        for (int i = 0; i < 900; i++) {
+            const Camera::AutoValues v = ac.sent();
+            const double gain = v.lines < 0 ? 1 : gainOf((v.gain >> 4 & 1) * 16 + (v.gain >> 5 & 1) * 16 + (v.gain & 15)), all = v.lines < 0 ? 255 : v.lines * gain;
+            Camera::Live l = {v.lines, v.lines < 0 ? 0 : stepOf(gain), 128, 128, 128, v.lift};
+            if (v.less) l.turn = i & 1 ? Camera::kShort : Camera::kLong, l.light = (float)(i & 1 ? 1.0 / v.less : (std::max)(1.0, 508 / all));
+            if (l.turn == Camera::kLong && i / 2 % 5 == 2) continue;
+            for (int y = 0; y < 480; y += 8) for (int x = 0; x < 640; x++) {
+                const double q = Processor::blackIn / 64.0 + 3 * (l.turn == Camera::kShort) + (x < 40 ? 2 : 0.05 * (0.5 + x / 1280.0)) * all * l.light;
+                f[y * 640 + x] = f[(y + 1) * 640 + x] = q >= 256 ? 255 : (uint8_t)lround(Camera::encodedAt(q));
+            }
+            ac.frame(f.data(), 640, 480, 120, cam, s, &l);
+            if (i > 300) low = (std::min)(low, all * v.lift), high = (std::max)(high, all * v.lift);
+        }
+        printf("two exposures, longer ones dropped: light from %.0f to %.0f\n", low, high);
+        CHECK(ac.sent().less && low > 780 && high < 870);  // 826 with none dropped; 350 before December 30
+    }
+    for (int fps : {60, 3}) {  // white balance ends within 1 % of grey, wherever it starts, and then holds still
+        using namespace ps3eye;
+        for (double start : {1.3, 1.03, 0.97}) {
+            Camera cam;
+            AutoControl ac;
+            Plain s;
+            s.autoExposure = 0, s.hdr = 0, s.whiteBalance = kWbAuto;
+            Kept k;
+            k.red = 100 * start, k.green = 128, k.blue = 200 / start;
+            ac.resume(cam, s, k, 640, fps);
+            std::vector<uint8_t> f(640 * 480);
+            Camera::AutoValues was[3] = {ac.sent(), ac.sent(), ac.sent()};
+            uint32_t rnd = 1;
+            int changes = 0;
+            for (int i = 0; i < 160; i++) {
+                const Camera::AutoValues v = was[i % 3];  // it takes three frames until a change shows
+                const Camera::Live l = {200, 0, v.red, v.green, v.blue, 1};
+                rnd = rnd * 1664525 + 1013904223;
+                const double odd = 1 + 0.006 * ((rnd >> 16 & 255) / 127.5 - 1);  // a frame's own error
+                for (int y = 0; y < 480; y += 8) for (int x = 0; x < 640; x++) for (int r = 0; r < 2; r++) {
+                    const double g = 30 + 60.0 * x / 640, c = r == (x & 1) ? v.green / 128.0 : r ? v.blue / 200.0 / odd : v.red / 100.0 * odd;
+                    f[(y + r) * 640 + x] = (uint8_t)lround(Camera::encodedAt(Processor::blackIn / 64.0 + g * c));
+                }
+                was[i % 3] = ac.sent();
+                ac.frame(f.data(), 640, 480, fps, cam, s, &l);
+                if (i > 110) changes += ac.sent().red != was[i % 3].red || ac.sent().blue != was[i % 3].blue;
+            }
+            const Camera::AutoValues v = ac.sent();
+            const double red = v.red / 100.0 * 128 / v.green - 1, blue = v.blue / 200.0 * 128 / v.green - 1;
+            printf("white balance at %d fps from %.0f %% off: red %+.1f %%, blue %+.1f %% after 160 frames, %d late changes\n", fps, 100 * (start - 1), 100 * red, 100 * blue, changes);
+            CHECK(fabs(red) < 0.02 && fabs(blue) < 0.02 && changes <= 2);
+        }
+    }
     for (int kind : {0, 1, 2, 3}) {  // automatic exposure follows clouds and dusk without lagging, gets to a lamp switched on at once, and lets one flash pass
         using namespace ps3eye;
         Camera cam;
         AutoControl ac;
-        Settings s;
+        Plain s;
         s.autoExposure = 1, s.hdr = 0, s.antiFlicker = kFlickerOff, s.whiteBalance = kWbManual, s.lowLatency = 0;
         std::vector<uint8_t> f(640 * 480);
         std::vector<Camera::AutoValues> asked;
@@ -447,7 +573,7 @@ static void selfTest() {
                               {"50 Hz light, 30 fps", 0.05, 0.2, 0, 30, kFlicker50, 306, 306}, {"the same, brighter", 0.1, 0.4, 0, 30, kFlicker50, 153, 153}, {"dark", 0.002, 0.008, 0, 60, kFlickerOff, 508, 508}}) {
             Camera cam;
             AutoControl ac;
-            Settings s;
+            Plain s;
             s.autoExposure = 1, s.antiFlicker = c.flicker, s.flickerSoft = 0, s.whiteBalance = kWbManual, s.lowLatency = 0;
             std::vector<uint8_t> f(640 * 480);
             int changes = 0, top = 0, clipped = 0;
@@ -505,7 +631,7 @@ static void selfTest() {
     }
     {  // picture adjustments: contrast keeps black and white, stays in order, and is steeper (or flatter) in the middle
         using ps3eye::Settings;
-        Settings s;
+        Plain s;
         uint8_t up[3][256], down[3][256], flat[3][256], l[3][256];
         ps3eye::Processor::curve(s, flat);
         s.contrast = 150, ps3eye::linkTone(s, &Settings::contrast), ps3eye::Processor::curve(s, up);
@@ -542,7 +668,7 @@ static void selfTest() {
         using namespace ps3eye;
         int strong[2];
         for (int dark : {0, 1}) {
-            Settings s;
+            Plain s;
             s.denoise = 1, s.denoiseAuto = 1, s.adjust = 0;
             Processor p;
             p.configure(640, 480), p.set(s), p.setLift(1);
@@ -563,7 +689,7 @@ static void selfTest() {
         std::vector<uint8_t> bay(640 * 480), out[2];
         for (int i = 0; i < 640 * 480; i++) bay[i] = (uint8_t)(40 + i % 640 / 4);
         for (int k = 0; k < 2; k++) {
-            Settings s;
+            Plain s;
             s.denoise = 0, s.contrast = k ? 180 : 100, linkTone(s, &Settings::contrast), s.saturation = k ? 150 : 100;
             Processor p;
             p.configure(640, 480), p.set(s), p.setLift(1), out[k].resize(640 * 480 * 3);
@@ -576,17 +702,17 @@ static void selfTest() {
     }
     {  // levels: by hand, and found by themselves
         using namespace ps3eye;
-        Settings s;
+        Plain s;
         uint8_t l[3][256];
         Processor::toned = true;  // the camera look: grey stays, black is deeper, always in order, also with levels
         for (int percent : {0, 50, 100, 150, 200}) for (int black : {0, 40}) {
-            s = Settings(), s.tone = percent, s.blackPoint = black, Processor::curve(s, l);
+            s = Plain(), s.tone = percent, s.blackPoint = black, Processor::curve(s, l);
             for (int i = 1; i < 256; i++) CHECK(l[1][i] >= l[1][i - 1]);
             CHECK(l[1][0] == 0 && l[1][255] == 255);
             if (!percent && !black) for (int i = 0; i < 256; i++) CHECK(l[1][i] == i);
             if (percent == 100 && !black) CHECK(l[1][118] == 118 && l[1][9] <= 3 && l[1][163] == 172 && l[1][140] - l[1][96] > 48);
         }
-        s = Settings();
+        s = Plain();
         Processor::toned = false;
         s.blackPoint = 50, s.whitePoint = 200, Processor::curve(s, l);
         CHECK(l[1][50] == 0 && l[1][20] == 0 && l[1][200] == 255 && l[1][230] == 255 && abs(l[0][125] - 128) <= 1);
@@ -597,7 +723,7 @@ static void selfTest() {
         std::vector<uint8_t> bay(W * H), out(W * H * 3);
         auto range = [&](int from, int to, int shift, bool automatic, int frames, Processor &p, int &black, int &white, int &least, int &most) {
             for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) bay[y * W + x] = (uint8_t)(from + (to - from) * (x / 2) / (W / 2 - 1) + (y & 1 && !(x & 1) ? shift : 0));  // blue differs
-            Settings a;
+            Plain a;
             a.shading = 0, a.autoLevels = automatic;
             p.set(a);
             for (int f = 0; f < frames; f++) p.process(bay.data(), Format::RGB24, out.data(), false);
@@ -632,7 +758,7 @@ static void selfTest() {
         const int w = 64, h = 48;
         std::vector<uint8_t> bay(w * h), rgb(w * h * 3), yuv(w * h * 3 / 2);
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) bay[y * w + x] = (uint8_t)(y & 1 ? (x & 1 ? 110 : 90) : (x & 1 ? 130 : 110));  // GRBG: 130, 110, 90
-        ps3eye::Settings s;
+        Plain s;
         s.denoise = s.shading = 0, s.saturation = 180;
         ps3eye::Processor p;
         p.configure(w, h), p.set(s);
@@ -645,7 +771,7 @@ static void selfTest() {
     {  // vibrance: weak colours gain more than strong ones, in proportion; grey stays grey and nothing goes past the end
         const int w = 64, h = 48;
         std::vector<uint8_t> bay(w * h), rgb(w * h * 3);
-        ps3eye::Settings s;
+        Plain s;
         s.denoise = s.shading = 0;
         ps3eye::Processor p;
         p.configure(w, h);
@@ -690,7 +816,7 @@ static void selfTest() {
         std::vector<uint8_t> bay(w * h), out(w * h * 3);
         double mean[2] = {};
         for (int dn = 0; dn < 2; dn++) {
-            ps3eye::Settings s;
+            Plain s;
             s.denoise = dn, s.shading = 0;
             ps3eye::Processor p;
             p.configure(w, h), p.set(s), p.setLift(4);
@@ -862,7 +988,7 @@ static void selfTest() {
                 rnd = rnd * 1664525 + 1013904223;
                 scene[y * W + x] = (uint8_t)(60 + 60 * sin(x / 37.0) * cos(y / 53.0) + (rnd >> 28) + (y * 40 / H));
             }
-        ps3eye::Settings s;
+        Plain s;
         s.denoise = 0, s.demosaic = 0, s.gamma = 100, s.contrast = 100, s.brightness = 0, s.saturation = 100, s.hue = 0;
         ps3eye::Processor pa, pb;
         pa.configure(W, H), pb.configure(W, H);
@@ -951,7 +1077,7 @@ static void selfTest() {
         using ps3eye::Camera;
         const int W = 640, H = 480;
         std::vector<uint8_t> bay(W * H), out(W * H * 3), outA(W * H * 3);
-        ps3eye::Settings s;
+        Plain s;
         s.denoise = 0, s.demosaic = 0, s.antiFlicker = ps3eye::kFlickerOff;
         ps3eye::Processor both, steps, alone;
         for (auto *p : {&both, &steps, &alone}) p->configure(W, H), p->set(s), p->setLift(1);
@@ -1005,7 +1131,7 @@ static void selfTest() {
         using ps3eye::Camera;
         const int W = 640, H = 480;
         std::vector<uint8_t> bay(W * H), out(W * H * 3);
-        ps3eye::Settings s;
+        Plain s;
         s.denoise = 0, s.demosaic = 0, s.hdr = 1, s.antiFlicker = ps3eye::kFlickerOff;
         ps3eye::Processor p;
         p.configure(W, H), p.set(s), p.setLift(1), p.setLight(0, 510, fps);
@@ -1028,24 +1154,30 @@ static void selfTest() {
         printf("a room under a window, %d fps: room at %.1f, stripes %.1f and %.1f, blue %.1f over red, %d specks\n", fps, room, dark, bright, blue, specks);
         CHECK(bright - dark > 5 && blue > 20 && bright < 245 && fabs(room - 105) < 1.5 && specks < 60);
     }
-    for (int kind = 0; kind < 3; kind++) {  // Colours blown out in both frames. White paper under a warm lamp up to 12 times white: the darker frame, 8 times
+    for (int kind = 0; kind < 5; kind++) {  // Colours blown out in both frames. White paper under a warm lamp up to 12 times white: the darker frame, 8 times
         // darker, loses green, then red, then blue; the picture stays grey and never gets darker towards the lamp. A red light stays red.
+        // Kind 3: at 120 fps a pixel goes full somewhere between a third and two thirds of that. Kind 4: black as far off as at 100 fps (30 December).
+        static const char *const names[] = {"warm lamp", "red light", "warm lamp, full pixels", "warm lamp, 120 fps", "warm lamp, black too high"};
         using ps3eye::Camera;
-        const int W = 640, H = 48;
+        const int W = 640, H = 96;  // the lower half is dark, to learn black from
         std::vector<uint8_t> bay(W * H), out(W * H * 3);
-        ps3eye::Settings s;
+        Plain s;
         s.denoise = 0, s.demosaic = 0, s.hdr = 1, s.antiFlicker = ps3eye::kFlickerOff;
         ps3eye::Processor p;
         p.configure(W, H), p.set(s), p.setLift(1);
+        if (kind == 3) p.setLight(0, 510, 120);
         const double times[3] = {1, 0.8, 2.2};  // of green, red, blue in the darker frame
         for (int n = 0; n < 160; n++) {
             const double much = n & 1 ? 0.125 : 1;
             for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
                 const int c = (x ^ y) & 1 ? y & 1 ? 2 : 1 : 0;
                 double light[3];
-                for (int i = 0; i < 3; i++) light[i] = 12.0 * x * x / W / W * (kind == 1 && i != 1 ? 0.2 : 1) * 240 * much / (n & 1 ? times[i] : 1);
+                for (int i = 0; i < 3; i++) light[i] = (y < H / 2 ? 12.0 * x * x / W / W : 0.02 * x / W) * (kind == 1 && i != 1 ? 0.2 : 1) * 240 * much / (n & 1 ? times[i] : 1);
                 if (kind == 2 && n & 1) for (int i = 0; i < 3; i++) for (int o = 0; o < 3; o++) if (o != i) light[i] += 0.062 * (std::max)(light[o] - 240, 0.0);  // full pixels spill
+                if (kind == 3 && n & 1 && light[c] > 80 + (x * 7919 + y * 104729) % 80) light[c] = 240;
+                if (kind == 4 && n & 1) light[c] += c == 2 ? 4.3 : 2.5;
                 bay[y * W + x] = Camera::encoded((int)(ps3eye::Processor::blackIn + (std::min)(64 * light[c], 15360.0)));
+                if (kind == 3 && n & 1 && light[c] == 240) bay[y * W + x] = 255;
             }
             p.setExposure(508, n & 1 ? Camera::kShort : Camera::kLong, (float)much, n & 1 ? kind == 2 ? 1.0f : 2.0f : 4.0f, n & 1 ? (float)times[1] : 1, n & 1 ? (float)times[2] : 1);
             p.begin(ps3eye::Format::RGB24, out.data(), false, n + 1), p.rows(bay.data(), H);
@@ -1058,14 +1190,14 @@ static void selfTest() {
             back = (std::max)(back, was - m[1]), was = m[1];
             if (kind == 1 && x > W / 4) { CHECK(m[2] > m[1] + 20); }
         }
-        printf("blown colours, %s: at most %.1f codes off grey, never more than %.2f darker towards the light, which ends at %.0f\n", kind == 0 ? "warm lamp" : kind == 1 ? "red light" : "warm lamp, full pixels", colour, back, was);
+        printf("blown colours, %s: at most %.1f codes off grey, never more than %.2f darker towards the light, which ends at %.0f\n", names[kind], colour, back, was);
         CHECK(back < 1 && (kind == 1 || colour < 6));
     }
     {  // The darker exposure's gain changes, and with it its black, by a code: in little light no picture may flash for that (28 December: 100 codes).
         using ps3eye::Camera;
         const int W = 640, H = 48;
         std::vector<uint8_t> bay(W * H), out(W * H * 3);
-        ps3eye::Settings s;
+        Plain s;
         s.denoise = 0, s.demosaic = 0, s.hdr = 1, s.antiFlicker = ps3eye::kFlickerOff;
         ps3eye::Processor p;
         p.configure(W, H), p.set(s), p.setLift(7.75);
@@ -1088,12 +1220,35 @@ static void selfTest() {
         printf("the darker exposure's gain changes: the picture at %.0f by at most %.1f codes\n", first, most);
         CHECK(first > 40 && most < 3);
     }
+    {   // The exposure moves on by 30 % while two take turns: the first picture is as bright as the later ones, whichever frame it starts with
+        using ps3eye::Camera;
+        const int W = 640, H = 480;
+        std::vector<uint8_t> bay(W * H), out(W * H * 3);
+        Plain s;
+        s.denoise = 0, s.demosaic = 0, s.hdr = 1;
+        ps3eye::Processor p;
+        p.configure(W, H), p.set(s);
+        double seen[80] = {};
+        for (int n = 0; n < 80; n++) {
+            const bool brief = n & 1;
+            const int lines = brief ? 64 : 508;
+            const float asked = 508.0f * (n < 41 ? 0.7f : n < 60 ? 0.9f : 0.75f), light = lines / asked;  // up before a short one, down before a long one
+            for (int i = 0; i < W * H; i++) bay[i] = Camera::encoded((int)(ps3eye::Processor::blackIn + 0.4 * 15360 * lines / 508));
+            p.setLift(508 / asked), p.setExposure(lines, brief ? Camera::kShort : Camera::kLong, light, 1, 1, 1, asked);
+            p.begin(ps3eye::Format::RGB24, out.data(), false, n + 1), p.rows(bay.data(), H);
+            for (int x = 40; x < 440; x++) seen[n] += out[(240 * W + x) * 3 + 1] / 400.0;
+        }
+        printf("two exposures while automatic exposure moves: the first picture at %.1f and %.1f, the later ones %.1f and %.1f\n", seen[41], seen[60], seen[50], seen[70]);
+        CHECK(seen[50] > 60 && fabs(seen[41] - seen[50]) < 1.5 && fabs(seen[60] - seen[70]) < 1.5);
+        CHECK(Camera::exactRate(640, 40) == 40 && ps3eye::darkRate(640, 40) == 50 && ps3eye::darkRate(320, 40) == 40);
+        CHECK(ps3eye::darkFits(1168) && !ps3eye::darkFits(560) && !ps3eye::darkFits(880));  // 8.7 and 13.8: what two damaged ones had
+    }
     for (int fps : {60, 90, 120}) {  // Two exposures in turn under a lamp that pulses by 25 % at 100 Hz, wall and lamp shade of 0.3 and 2 times white:
         // no bands and no flicker, though neither exposure is a whole cycle.
         using ps3eye::Camera;
         const int W = 640, H = 480;
         std::vector<uint8_t> bay(W * H), out(W * H * 3);
-        ps3eye::Settings s;
+        Plain s;
         s.denoise = 0, s.demosaic = 0, s.hdr = 1, s.flickerSoft = 0, s.antiFlicker = ps3eye::kFlicker50;
         ps3eye::Processor p;
         p.configure(W, H), p.set(s), p.setLift(1), p.setLight(ps3eye::AutoControl::bandPeriod(s, W, fps), 510);
@@ -1131,7 +1286,7 @@ static void selfTest() {
         // within a second after automatic exposure has settled, nothing is done on the right, and a frame nobody asked for does no harm
         const int W = 640, H = 480;
         std::vector<uint8_t> bay(W * H), out(W * H * 3 / 2);
-        ps3eye::Settings s;
+        Plain s;
         s.denoise = 0, s.shading = 0;
         ps3eye::Processor pr[2];
         for (int k = 0; k < 2; k++) s.flickerTube = !k, pr[k].configure(W, H), pr[k].set(s), pr[k].setLight(459, 510);
@@ -1174,7 +1329,7 @@ static void selfTest2() {
     p.configure(w, h);
     memset(bay, 100, sizeof bay);
     for (int v = 0; v < 4; v++) {  // uniform grey stays uniform grey in every format and orientation
-        ps3eye::Settings s;
+        Plain s;
         s.mirror = v & 1, s.flip = v >> 1;
         p.set(s);
         p.process(bay, Format::RGB24, out, v & 1);
@@ -1192,7 +1347,7 @@ static void selfTest2() {
     // A colour pixel lands where mirror/flip say: R of GRBG is at (1,0); upright BGR top row.
     memset(bay, 0, sizeof bay);
     bay[1] = 200;
-    ps3eye::Settings s;
+    Plain s;
     s.demosaic = 0;  // bilinear: no colour spills to where there is none
     p.set(s);
     p.process(bay, Format::RGB24, out, false);
@@ -1218,7 +1373,7 @@ static void selfTest2() {
         CHECK(cal.finish(map) == ps3eye::kCalDone);
         ps3eye::Processor ps;
         ps.configure(W, H);
-        ps3eye::Settings s2;
+        Plain s2;
         s2.shading = 1, s2.demosaic = 0, s2.shadingStrength = 100;
         ps.set(s2);
         ps.process(b.data(), Format::RGB24, o.data(), false);  // not calibrated yet: unchanged
@@ -1250,7 +1405,7 @@ static void selfTest2() {
         p1.configure(W, H), p2.configure(W, H);
         p1.setShading(map), p2.setShading(map);
         for (int v = 0; v < 48; v++) {
-            ps3eye::Settings s2;
+            Plain s2;
             s2.mirror = v & 1, s2.flip = (v >> 1) & 1, s2.denoise = (v >> 2) & 1, s2.saturation = 150, s2.gamma = 150, s2.demosaic = v >= 24;
             s2.shading = (v / 3) & 1, s2.shadingStrength = 30 + v;
             Format fm = (Format)(((v % 24) >> 3) % 3);
@@ -1272,7 +1427,7 @@ static void selfTest2() {
         std::vector<uint8_t> b(W * H), o(W * H * 3);
         for (int k = 0; k < 4; k++) {
             ps3eye::Processor pd;
-            ps3eye::Settings sd;
+            Plain sd;
             sd.denoise = k & 1, sd.shading = 0;
             if (k & 2) sd.contrast = 150, ps3eye::linkTone(sd, &ps3eye::Settings::contrast);
             pd.configure(W, H), pd.set(sd);
@@ -1296,7 +1451,7 @@ static void selfTest2() {
         }
         std::fill(b.begin(), b.end(), (uint8_t)100);  // 100 lifted: the mean of the picture is the curve's exact value
         ps3eye::Processor pd;
-        ps3eye::Settings sd;
+        Plain sd;
         sd.shading = 0, sd.gamma = 107;
         uint16_t fine[3][ps3eye::Processor::kFineN];
         ps3eye::Processor::fineCurve(sd, fine);
@@ -1307,10 +1462,10 @@ static void selfTest2() {
         for (double m : mean) CHECK(fabs(m - fine[1][1600] / 256.0) < 0.05);
     }
     whoTest();
-    {  // showRows: exactly the middle of the whole picture, in every format and with everything on, and there before the frame ends
-        const int W = 640, H = 480, R = 360, C = (H - R) / 2;
+    for (int R : {360, 400}) {  // showRows: exactly the middle of the whole picture, in every format and with everything on, and there before the frame ends
+        const int W = 640, H = 480, C = (H - R) / 2;
         std::vector<uint8_t> bay(W * H), all(W * H * 3), mid(W * R * 3);
-        ps3eye::Settings s;
+        Plain s;
         s.denoise = 1, s.flip = 1, s.tone = 1;
         ps3eye::Processor whole, part;
         whole.configure(W, H), part.configure(W, H), part.showRows(R);
@@ -1340,7 +1495,7 @@ static void selfTest2() {
         double tint[2] = {};
         for (int method : {0, 1}) {
             ps3eye::Processor p1;
-            ps3eye::Settings s1;
+            Plain s1;
             s1.denoise = 0, s1.demosaic = method;
             p1.configure(W, H), p1.set(s1);
             for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) b[y * W + x] = (x + y / 8) % 10 < 4 ? 30 : 180;
@@ -1357,7 +1512,7 @@ static void selfTest2() {
         const uint8_t two[2][3] = {{205, 120, 90}, {70, 60, 50}};
         for (int method : {0, 1}) {
             ps3eye::Processor p1;
-            ps3eye::Settings s1;
+            Plain s1;
             s1.denoise = 0, s1.demosaic = method;
             p1.configure(W, H), p1.set(s1);
             auto is = [&](int x, int y, int c) { return (int)two[(x + y / 3) % 12 < 6][c]; };
@@ -1369,7 +1524,7 @@ static void selfTest2() {
         CHECK(off[1] < 3.8);  // 3.9 where the green takes all of each pixel's own bend, as until 1.1.25; 5.1 where red and blue follow green one to one too
     }
     {   // Nothing that is done to the finished picture, or to the sound, may make the camera write to its sensor; what is the sensor's own must.
-        ps3eye::Settings a, b;
+        Plain a, b;
         b.sharpen = 1, b.sharpness = 200, b.sharpLimit = 90, b.brightness = 40, b.saturation = 0, b.autoLevels = 1, b.adjust = 0, b.denoise = 1, b.shading = 0, b.demosaic = 0, b.micStrength = 70;
         CHECK(ps3eye::Camera::sensorsOwn(a) == ps3eye::Camera::sensorsOwn(b));
         for (auto p : {&ps3eye::Settings::exposure, &ps3eye::Settings::hdr, &ps3eye::Settings::darkFrame, &ps3eye::Settings::blue, &ps3eye::Settings::lift, &ps3eye::Settings::keepBright})
@@ -1388,7 +1543,7 @@ static void selfTest2() {
                 b[y * W + x] = (uint8_t)lround(four(c, r));
             }
             ps3eye::Processor p1;
-            ps3eye::Settings s1;
+            Plain s1;
             s1.denoise = 0;
             p1.configure(W, H), p1.set(s1);
             p1.process(b.data(), Format::RGB24, o.data(), false);
@@ -1404,7 +1559,7 @@ static void selfTest2() {
         std::vector<int> cell(W * H / 4);
         for (int &c : cell) c = rand() % 60 - 30;
         for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) clean[y * W + x] = (uint8_t)(100 + cell[y / 2 * (W / 2) + x / 2] * (((x ^ y) & 1) ? 1 : 0));  // red and blue
-        ps3eye::Settings s1;
+        Plain s1;
         s1.denoise = 0;
         ps3eye::Processor p0, p1;
         p0.configure(W, H), p0.set(s1), p0.process(clean.data(), Format::RGB24, is.data(), false);
@@ -1424,7 +1579,7 @@ static void selfTest2() {
         const int W = 64, H = 48;
         std::vector<uint8_t> b(W * H), was(W * H * 3), is(W * H * 3);
         for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) b[y * W + x] = (uint8_t)(128 + 60 * sin(x * 0.9 + y * 0.3) + 40 * sin(y * 0.8 - x * 0.2));
-        ps3eye::Settings s1;
+        Plain s1;
         s1.denoise = 0, s1.sharpness = 150, s1.sharpLimit = 60;
         for (int on : {0, 1}) {
             ps3eye::Processor p1;
@@ -1453,6 +1608,21 @@ static void selfTest2() {
                     worst = (std::max)(worst, e), sum += e / (3.0 * W * H), change += fabs(add) / (3.0 * W * H);
                 }
             }
+        // The view of what it adds: 4 times that, on grey, in all three colours.
+        {
+            std::vector<uint8_t> view(W * H * 3);
+            ps3eye::Processor p1;
+            p1.configure(W, H), p1.set(s1), p1.onlySharpening = true, p1.process(b.data(), Format::RGB24, view.data(), false);
+            double off = 0, seen = 0;
+            for (int y = 2; y < H - 2; y++)
+                for (int x = 2; x < W - 2; x++) {
+                    double blur = 0;
+                    for (auto &l : looks[pattern]) blur += luma(x + l[0], y + l[1]) / 4;
+                    const double want = 127.5 + 4 * (std::min)((std::max)((luma(x, y) - blur) * 1.5 * part[pattern], -0.06 * 255), 0.06 * 255);
+                    for (int c = 0; c < 3; c++) off += fabs(view[(y * W + x) * 3 + c] - want), seen += fabs(want - 127.5);
+                }
+            CHECK(off < 0.12 * seen);
+        }
         printf("LumaSharpen, pattern %d: changes %.2f codes, off by %.2f, at most %.1f\n", pattern, change, sum, worst);
         CHECK(change > 2 && sum < 0.8 && worst < 3);  // both pictures are dithered to whole codes
     }
@@ -1461,7 +1631,7 @@ static void selfTest2() {
         const int W = 64, H = 48;
         std::vector<uint8_t> b(W * H), o(W * H * 3);
         ps3eye::Processor p1;
-        ps3eye::Settings s1;
+        Plain s1;
         s1.denoise = 1, s1.shading = 0;
         p1.configure(W, H), p1.set(s1);
         uint32_t seed = 1;
@@ -1487,7 +1657,7 @@ static void selfTest2() {
         CHECK(is < was / 20 && left < 106 && right > 184);
     }
     // Noise filter: a still picture is averaged, a big change passes at once.
-    s = ps3eye::Settings();
+    s = Plain();
     s.denoise = 1;
     p.set(s);
     for (int i = 0; i < 30; i++) {
@@ -1506,7 +1676,7 @@ static void selfTest2() {
             std::vector<uint8_t> b(w * h), o(w * h * 3);
             ps3eye::Processor pd;
             pd.configure(w, h);
-            ps3eye::Settings sd;
+            Plain sd;
             sd.denoise = 1, sd.denoiseStrength = strength, sd.denoiseAuto = strength == 50, sd.demosaic = 0;
             pd.set(sd);
             for (int f = 0; f < 12; f++) {
@@ -1529,7 +1699,7 @@ static void selfTest2() {
         std::vector<uint8_t> b(W * H), o(W * H * 3);
         ps3eye::Processor pd;
         pd.configure(W, H);
-        ps3eye::Settings sd;
+        Plain sd;
         sd.denoise = 1, sd.denoiseStrength = 100, sd.demosaic = 0;
         pd.set(sd);
         double trail = 0, bg = 0;
@@ -1632,7 +1802,7 @@ static void darkSurvey(const char *dir) {
                           {640, 20, false}, {640, 15, false}, {640, 10, false}, {320, 187, true}, {320, 150, false},
                           {320, 137, false}, {320, 125, false}, {320, 100, false}, {320, 90, false}, {320, 75, false},
                           {320, 60, false}, {320, 50, false}, {320, 40, false}, {320, 37, false}, {320, 30, false}, {320, 15, false}};
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 0, s.antiFlicker = ps3eye::kFlickerOff, s.whiteBalance = ps3eye::kWbManual;
     s.red = s.green = s.blue = 128, s.darkFrame = 0;  // what the sensor sends: these frames make the dark maps
     for (const Mode &m : modes) {
@@ -1738,7 +1908,7 @@ static void darkRepeat(int width, int fps, const char *list) {
     auto devs = testDevices();
     ps3eye::Camera cam;
     if (devs.empty() || !cam.open(devs[0])) { printf("no camera, or it is in use\n"); return; }
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 0, s.antiFlicker = ps3eye::kFlickerOff, s.whiteBalance = ps3eye::kWbManual, s.gain = ps3eye::gainStep(63), s.exposure = 510;
     cam.setSettings(s);
     cam.start(width, fps);
@@ -1800,7 +1970,7 @@ static void darkWb() {
     auto devs = testDevices();
     ps3eye::Camera cam;
     if (devs.empty() || !cam.open(devs[0])) { printf("no camera, or it is in use\n"); return; }
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 0, s.antiFlicker = ps3eye::kFlickerOff, s.whiteBalance = ps3eye::kWbManual, s.gain = ps3eye::gainStep(63), s.exposure = 510;
     cam.setSettings(s);
     cam.start(640, 60);
@@ -1843,7 +2013,7 @@ static int replay(const char *in, int w, int strength, const char *out, int demo
     if (!f || !g) { printf("cannot open %s or %s\n", in, out); return 1; }
     const int h = w * 3 / 4;
     std::vector<uint8_t> b((size_t)w * h), o((size_t)w * h * 3);
-    ps3eye::Settings s;
+    Plain s;
     s.denoise = strength > 0, s.denoiseStrength = strength, s.mirror = 0, s.shading = 0;
     ps3eye::Processor p;
     s.demosaic = demosaic;
@@ -1949,7 +2119,7 @@ static void noiseSweep(const char *dir, int which) {
     for (int f : {75, 60}) for (int e = 250; e <= 255; e++) kept.push_back(std::to_string(f) + names[e - 250]), cases3.push_back({kept.back().c_str(), 640, f, e, target(0x88)});
     const std::vector<Case> &cases = which == 3 ? cases3 : which == 2 ? cases2 : cases1;
     auto devs = testDevices();
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 0, s.antiFlicker = ps3eye::kFlickerOff, s.whiteBalance = ps3eye::kWbManual;
     s.red = s.green = s.blue = 128, s.darkFrame = 0;
     char path[MAX_PATH];
@@ -2039,7 +2209,7 @@ static void clockLight(const char *dir) {
     FILE *csv = fopen(path, "w");
     if (!csv) { printf("cannot write %s\n", path); return; }
     fprintf(csv, "width,fps,case,gain,exposure,real_fps,bad_frames,longest_gap_ms,level,noise,clipped_percent\n");
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 0, s.antiFlicker = ps3eye::kFlickerOff, s.whiteBalance = ps3eye::kWbManual;
     s.red = s.green = s.blue = 128;
     LARGE_INTEGER fq;
@@ -2112,7 +2282,7 @@ static void blackJitter(int fps, const char *dump, int gain, int exposure) {
     auto devs = testDevices();
     ps3eye::Camera cam;
     if (devs.empty() || !cam.open(devs[0])) { printf("no camera, or it is in use\n"); return; }
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 0, s.antiFlicker = ps3eye::kFlickerOff, s.whiteBalance = ps3eye::kWbManual;
     s.red = s.green = s.blue = 128, s.darkFrame = 0, s.exposure = 508, s.gain = ps3eye::gainStep(63);
     cam.darkCapture = ps3eye::Camera::kBlackTarget;
@@ -2176,7 +2346,7 @@ static void darkStudy(const char *dir) {
     ps3eye::Camera cam;
     if (devs.empty() || !cam.open(devs[0])) { printf("no camera, or it is in use\n"); return; }
     CreateDirectoryA(dir, nullptr);
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 0, s.antiFlicker = ps3eye::kFlickerOff, s.whiteBalance = ps3eye::kWbManual;
     s.red = s.green = s.blue = 128, s.darkFrame = 0;
     cam.darkCapture = ps3eye::Camera::kBlackCapture;
@@ -2225,7 +2395,7 @@ static void darkCheck(int width, int fps, int warm) {
     auto devs = testDevices();
     ps3eye::Camera cam;
     if (devs.empty() || !cam.open(devs[0])) { printf("no camera, or it is in use\n"); return; }
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 0, s.antiFlicker = ps3eye::kFlickerOff, s.whiteBalance = ps3eye::kWbManual;
     s.red = s.green = s.blue = 128;
     cam.setSettings(s);
@@ -2287,7 +2457,7 @@ static void darkBoostCheck(int width, int fps) {
     auto devs = testDevices();
     ps3eye::Camera cam;
     if (devs.empty() || !cam.open(devs[0])) { printf("no camera, or it is in use\n"); return; }
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 0, s.antiFlicker = ps3eye::kFlickerOff, s.whiteBalance = ps3eye::kWbAuto;
     cam.setSettings(s);
     cam.start(width, fps);
@@ -2339,7 +2509,7 @@ static void liftCheck(int w, int fps, int lines, bool filter) {
     auto devs = testDevices();
     ps3eye::Camera cam;
     if (devs.empty() || !cam.open(devs[0])) { printf("no camera, or it is in use\n"); return; }
-    ps3eye::Settings s;
+    Plain s;
     s.antiFlicker = ps3eye::kFlickerOff, s.whiteBalance = ps3eye::kWbAuto, s.denoise = filter, s.denoiseStrength = 100, s.shading = 0;
     cam.setSettings(s);
     cam.start(w, fps);
@@ -2366,7 +2536,7 @@ static void liftCheck(int w, int fps, int lines, bool filter) {
             for (int i = 0; i < (filter ? 60 : 400); i++) {
                 const uint8_t *b = cam.takeFrame(&q, 1000);
                 if (!b) { printf("no frame\n"); return; }
-                p.setLift(cam.live().total()), p.setExposure(cam.live().lines, cam.live().turn, cam.live().light, cam.live().own, cam.live().redTimes, cam.live().blueTimes);
+                p.setLift(cam.live().total()), p.setExposure(cam.live().lines, cam.live().turn, cam.live().light, cam.live().own, cam.live().redTimes, cam.live().blueTimes, cam.live().asked());
                 p.process(b, Format::RGB24, out.data(), false);
                 if (i < 28) { last = out; continue; }
                 got++;
@@ -2396,7 +2566,7 @@ static void boostTest(int w, int fps) {
     auto devs = testDevices();
     ps3eye::Camera cam;
     if (devs.empty() || !cam.open(devs[0])) { printf("no camera, or it is in use\n"); return; }
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 1, s.antiFlicker = ps3eye::kFlicker50, s.whiteBalance = ps3eye::kWbAuto, s.darkFrame = 1;
     cam.setSettings(s);
     cam.start(w, fps);
@@ -2433,7 +2603,7 @@ static void flickerFrames(const char *dir, int fps, int gain) {
     auto devs = testDevices();
     ps3eye::Camera cam;
     if (devs.empty() || !cam.open(devs[0])) { printf("no camera, or it is in use\n"); return; }
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 0, s.antiFlicker = ps3eye::kFlickerOff, s.whiteBalance = ps3eye::kWbManual, s.gain = ps3eye::gainStep(gain);
     s.red = s.green = s.blue = 128, s.darkFrame = 1;
     cam.setSettings(s);
@@ -2469,7 +2639,7 @@ static void bandLive(int fps, int width, bool user) {
     auto devs = testDevices();
     ps3eye::Camera cam;
     if (devs.empty() || !cam.open(devs[0])) { printf("no camera, or it is in use\n"); return; }
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 0, s.antiFlicker = ps3eye::kFlicker50, s.whiteBalance = ps3eye::kWbManual, s.gain = ps3eye::gainStep(63);
     s.red = s.green = s.blue = 128, s.denoise = 0;
     if (user) s = ps3eye::loadSettings(ps3eye::cameraOn(ps3eye::cameraId(devs[0])));  // the user's saved settings, as they are
@@ -2506,7 +2676,7 @@ static void bandLive(int fps, int width, bool user) {
             for (int n = 0; n < 78; n++) {  // 30 frames to settle (exposure, estimate), then 48 measured
                 const uint8_t *b = cam.takeFrame(&q, 1000);
                 if (!b) continue;
-                proc.setExposure(cam.live().lines, cam.live().turn, cam.live().light, cam.live().own, cam.live().redTimes, cam.live().blueTimes);
+                proc.setExposure(cam.live().lines, cam.live().turn, cam.live().light, cam.live().own, cam.live().redTimes, cam.live().blueTimes, cam.live().asked());
                 proc.process(b, ps3eye::Format::RGB24, out.data(), false);
                 if (n < 30) continue;
                 std::vector<double> r(H);
@@ -2549,7 +2719,7 @@ static void aeTest(int width, int fps) {
     ps3eye::Camera cam;
     if (devs.empty() || !cam.open(devs[0])) { printf("no camera, or it is in use\n"); return; }
     for (int soft : {0, 1, 2}) {  // 2: anti-flicker off
-        ps3eye::Settings s;
+        Plain s;
         s.autoExposure = 1, s.antiFlicker = soft == 2 ? ps3eye::kFlickerOff : ps3eye::kFlickerAuto, s.flickerSoft = soft, s.whiteBalance = ps3eye::kWbManual;
         s.red = s.green = s.blue = 128;
         cam.setSettings(s);
@@ -2583,7 +2753,7 @@ static bool handOver(int width, int fps) {
     if (devs.empty() || !cam.open(devs[0])) { printf("no camera, or it is in use\n"); return false; }
     bool good = true;
     for (int what = 1; what <= 3; what++) {
-        ps3eye::Settings s;
+        Plain s;
         s.antiFlicker = ps3eye::kFlicker50, s.shading = 0;
         cam.setSettings(s);
         if (!cam.start(width, fps)) return false;
@@ -2602,7 +2772,7 @@ static bool handOver(int width, int fps) {
                 const uint8_t *f = cam.takeFrame(&q, 1000);
                 if (!f) return false;
                 if (part || n < settle) ac.frame(f, W, H, fps, cam, s);
-                proc.setLift(cam.live().total()), proc.setExposure(cam.live().lines, cam.live().turn, cam.live().light, cam.live().own, cam.live().redTimes, cam.live().blueTimes);
+                proc.setLift(cam.live().total()), proc.setExposure(cam.live().lines, cam.live().turn, cam.live().light, cam.live().own, cam.live().redTimes, cam.live().blueTimes, cam.live().asked());
                 proc.process(f, ps3eye::Format::RGB24, out.data(), false);
                 if (n < (part ? 12 : settle)) continue;
                 for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) for (int c = 0; c < 3; c++)
@@ -2656,7 +2826,7 @@ static void sceneSurvey(const char *dir) {
     struct Row { int w, fps, e, g; double ms, mean, sd, snr, clip; };
     std::vector<Row> rows;
     const std::pair<int, int> modes[] = {{640, 75}, {640, 60}, {640, 30}, {640, 15}, {320, 187}, {320, 60}, {320, 30}};
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 0, s.antiFlicker = ps3eye::kFlickerOff, s.whiteBalance = ps3eye::kWbManual;
     s.red = s.green = s.blue = 128, s.darkFrame = 0;  // untouched raw, for the noise research
     for (auto [mw, mf] : modes) {
@@ -2725,7 +2895,7 @@ static double ghostRun(const GhostCase &c, int strength, double &trailOut, doubl
     std::vector<int> truth(W * H), lastCovered(W * H, -100);
     ps3eye::Processor pd;
     pd.configure(W, H);
-    ps3eye::Settings sd;
+    Plain sd;
     sd.denoise = strength > 0, sd.denoiseStrength = strength > 0 ? strength : 50, sd.denoiseAuto = adapts, sd.demosaic = 0;
     pd.set(sd), pd.setLift(c.lift);
     uint8_t lifted[4096];
@@ -2806,7 +2976,7 @@ static void recordMotion(const char *dir, int width, int fps, double seconds) {
     auto devs = testDevices();
     ps3eye::Camera cam;
     if (devs.empty() || !cam.open(devs[0])) { printf("no camera, or it is in use (error %lu)\n", GetLastError()); return; }
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = 1, s.antiFlicker = ps3eye::kFlickerAuto, s.flickerSoft = 1, s.whiteBalance = ps3eye::kWbManual;
     s.red = s.green = s.blue = 128, s.darkFrame = 0, s.denoise = 0;
     cam.setSettings(s);
@@ -2944,7 +3114,7 @@ static int bench() {  // pipeline speed without the camera, warm caches
     p.setShading(flat);
     for (int dn = 0; dn < 10; dn++)
         for (int f = 0; f < 3; f++) {
-            ps3eye::Settings s;
+            Plain s;
             s.denoise = dn == 2 || dn == 7, s.demosaic = dn > 0, s.shading = dn == 3, s.flickerTube = dn == 5, s.sharpen = dn < 8 ? 0 : dn - 7;
             p.set(s);
             p.setLight(dn == 4 || dn == 5 || dn == 7 ? 459 : 0, 510);
@@ -3091,7 +3261,7 @@ int main(int argc, char **argv) {
     double secs = argc > 3 ? atof(argv[3]) : 3;
     const char *fmtName = argc > 6 ? argv[6] : "i420";
     Format fmt = !strcmp(fmtName, "rgb") ? Format::RGB24 : !strcmp(fmtName, "yuy2") ? Format::YUY2 : Format::I420;
-    ps3eye::Settings s;
+    Plain s;
     s.autoExposure = !(argc > 5 && strcmp(argv[5], "auto"));
     s.whiteBalance = s.autoExposure ? ps3eye::kWbAuto : ps3eye::kWbManual;
     if (argc > 5 && strcmp(argv[5], "auto") && sscanf(argv[5], "%d,%d", &s.exposure, &s.gain) != 2) s.exposure = 240, s.gain = ps3eye::gainStep(16);
@@ -3133,7 +3303,7 @@ int main(int argc, char **argv) {
         uint64_t id;
         const uint8_t *bay = cam.beginFrame(&id, 1000);
         if (!bay) { printf("timeout\n"); break; }
-        proc.setLift(cam.live().total()), proc.setExposure(cam.live().lines, cam.live().turn, cam.live().light, cam.live().own, cam.live().redTimes, cam.live().blueTimes);
+        proc.setLift(cam.live().total()), proc.setExposure(cam.live().lines, cam.live().turn, cam.live().light, cam.live().own, cam.live().redTimes, cam.live().blueTimes, cam.live().asked());
         proc.begin(fmt, out.data(), true);
         int r = 0;
         bool done = false;

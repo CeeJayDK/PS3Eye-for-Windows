@@ -3,7 +3,8 @@ by CeeJay.dk (https://ceejay.dk)
 New versions and source code: https://github.com/CeeJayDK/PS3Eye-for-Windows
 
 Makes the PlayStation 3 Eye camera (and its microphone) work in every Windows app:
-Discord, OBS, Zoom, Teams, browsers, VLC, and older 32-bit programs. CL-Eye is not needed.
+Discord, OBS, Zoom, Teams, browsers, VLC, and older 32-bit programs. It is a complete package:
+no other driver is needed.
 
 
 INSTALLING
@@ -12,8 +13,8 @@ INSTALLING
 2. Run the setup (PS3EyeCamera-Setup and its version number) and click through it. Windows asks once for permission.
    Windows may first say that it protected your PC, because the setup isn't signed with a paid certificate:
    click More info, then Run anyway.
-   "Windows Camera app and other modern apps" adds the camera to programs that don't list DirectShow cameras.
-3. Unplug the camera and plug it in again.
+   On Windows 11 it asks about the "Windows Camera app and other modern apps": that part isn't tested there yet.
+3. Unplug the camera and plug it in again, or restart Windows.
 4. Open "PS3 Eye Camera" from the Start menu to see the picture.
 
 If CL-Eye is already installed, its driver is kept: both work with this camera.
@@ -41,8 +42,9 @@ and are remembered.
   Copy the picture   The two sheets in the title bar, or Ctrl+C: puts the picture on the
                    clipboard, with all settings applied, ready to paste into another program.
   Preview mode     The menu next to Preview: the resolution and frame rate this preview
-                   asks for (other apps choose their own). 640 x 360 shows the middle of the
-                   640 x 480 picture, as an app that asks for that gets it.
+                   asks for (other apps choose their own). 640 x 360 (for 16:9 screens) and
+                   640 x 400 (for 16:10) show the middle of the 640 x 480 picture, as an app
+                   that asks for that gets it.
   Under the picture, on every tab: how old the picture and the sound are when an app gets them,
   and how far apart. The picture's delay is half the exposure plus half a frame, the sound's is
   what Windows and Less noise need. People notice sound that is more than about 125 ms late.
@@ -53,6 +55,8 @@ and are remembered.
   the order the picture goes through them. Each camera has its own, for its microphones too: you
   change those of the camera shown in the title bar, and Defaults resets only those. A camera also
   remembers what the automatic settings had found, and starts from there next time.
+  Rest the mouse on any setting to read what it does, and what delay it adds. The About tab has a
+  short guide to the best picture and sound.
   The - and + buttons beside a slider move it by one step. A double click or a right click on a
   slider puts that one back to its default.
 
@@ -68,6 +72,10 @@ CAMERA
                    only as dark as that takes: 2 to 8 times. The frame rate stays the same. Things
                    that move fast can look a little grainier. Off at first; not with Low latency,
                    nor over 250 pictures a second.
+                   While it is on but not in use, it is grey: nothing is too bright, or it would do
+                   more harm than good. The bright picture is always as long as a whole frame, so at
+                   20 pictures a second and slower it can be so much too bright that more is lost
+                   around a lamp than the darker picture gives back. A window or a dark room is fine.
 
   Low latency      For eye and motion tracking and lag measurement: automatic exposure is kept
                    under 2 ms, Light flicker and the Noise filter are off. The picture is
@@ -136,19 +144,20 @@ PROCESSING
                    it takes bias frames, which show what the electronics add. That takes up to
                    three minutes, once, with the lens open; Stop ends it. They remove the stripes and
                    part of the specks. Dark frames are better, most of all at 75 frames.
-  Calibrate for dim light   In dim light every pixel also shows a little too much or too little,
+  Flat frames      In dim light every pixel also shows a little too much or too little,
                    which looks like grain that stays in place when nothing moves. Dark frames
                    can't show that, because it needs some light. Show a white picture on a phone
                    at its lowest brightness, with automatic brightness off and the screen set to
                    stay on, lay the lens flat on the middle of it, cover both with a cloth, and
-                   click Calibrate for dim light. It takes about a minute, once for each camera,
+                   click Capture flat frames. It takes about a minute, once for each camera,
                    and says so if the screen is too bright or its light changes. From
                    then on about half of that grain is gone at 640 x 480 at 30, 60 and 75
                    frames; at 320 x 240 and at 15, 33 and 40 frames it does less. It belongs to
                    dark frame subtraction: that switch turns both on and off. Take dark frames
-                   before it. It costs 5 to 10 % of one processor core.
+                   before it. It costs 5 to 10 % of one processor core. (Astronomers take
+                   darks out of the corners with flat frames too; here Lens shading does that.)
   Show             The picture, or the camera's own noise pattern as a grey picture, amplified:
-                   the saved dark frames, or live bias frames. Those use the shortest exposure, so
+                   the saved dark frames, the saved flat frames, or live bias frames. The last use the shortest exposure, so
                    they show the electronics' noise and the lens can stay open. Dark minus bias
                    frames leaves what the sensor itself adds; give it half a minute. How much each pixel
                    changes shows noise, flicker and movement, compared with what is usual for its
@@ -194,11 +203,14 @@ PICTURE
   Black point, White point   The same by hand: what is this dark becomes black, what is this bright
                    becomes white. On automatic they show what it found, and turning automatic off
                    keeps that. To move the middle use Gamma.
-  LumaSharpen      Makes edges and fine detail crisper, by CeeJay.dk's LumaSharpen from SweetFX. Off at
-                   first. Normal is the finest. Wider sharpens coarser detail and brings out less grain.
+  LumaSharpen      Makes edges and fine detail crisper, by CeeJay.dk's LumaSharpen from SweetFX. Wider at
+                   first, which sharpens coarser detail and brings out less grain. Normal is the finest.
                    Pyramid is a little stronger. Strength: how much. Limit: the most a pixel may change;
                    lower it if edges get bright or dark lines. It sharpens grain too, so use it with the
                    noise filter. It works on the finished picture, on brightness only.
+                   Show sharpening helps to find the best Strength and Limit: grey is no change, and what
+                   is added or taken away shows 4 times as strong. Only the settings
+                   app has it, and other apps keep getting the normal picture.
   Adjustments on   Turn it off for a moment to compare. The values are kept.
   Reset adjustments   Puts only these back.
   Mirror, Upside down   Flip the picture.
@@ -217,7 +229,6 @@ SOUND
                    Off: only combined.
                    Adds delay: 22 ms for the neural network, 10 ms for the others. The line under
                    the picture says how late the sound is in all, and how long after the picture.
-                   Rest the mouse on any setting that matters for delay to read what it adds.
                    The camera's own tones while it films (960 Hz at 60 fps) are removed as well,
                    after about eight quiet seconds, also with Less noise off.
   Strength         How much of the noise goes. 25 suits most rooms. Higher makes pauses quieter,
@@ -289,7 +300,7 @@ Number 1 and 2 are always in the list; the numbers are those of the tabs in the 
 program that asks for a camera that isn't plugged in gets no picture, not the other camera's.
 "PS3Eye Camera" without a number is CL-Eye's.
 Resolutions: 640 x 480 at up to 120 frames per second, 320 x 240 at up to 375, and 640 x 360
-(16:9, the middle of the same picture) at up to 120. A program picks one itself or lets you choose.
+(16:9) or 640 x 400 (16:10), the middle of the same picture, at up to 120. A program picks one itself or lets you choose.
 
 
 IF SOMETHING IS WRONG

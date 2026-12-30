@@ -4,21 +4,22 @@ Makes Sony's **PlayStation 3 Eye** a proper webcam and microphone on 64-bit and 
 a camera driver, a microphone clean-up and a settings app. By [CeeJay.dk](https://ceejay.dk).
 
 It works in the programs that list DirectShow cameras: Discord, OBS, Zoom, Edge, Chrome, Firefox, VLC and older
-32-bit programs, and in Windows' own Camera app. CL-Eye is not needed, and is left alone if you have it.
+32-bit programs, and in Windows' own Camera app. It is a complete package, with everything the camera and its microphones
+need: you don't have to install any other driver.
 
 ![The settings app: camera, picture and sound](docs/settings.png)
 
 ## What it does
 
 **Camera**
-- 640 × 480 at up to 120 fps, 320 × 240 at up to 375 fps, and 640 × 360 (16:9, the middle of the picture) at up to 120 fps.
+- 640 × 480 at up to 120 fps, 320 × 240 at up to 375 fps, and 640 × 360 (16:9) or 640 × 400 (16:10), the middle of the picture, at up to 120 fps.
 - Low delay: the picture is made while it still arrives over USB, straight into the program's buffer. Without the noise
   filter it is ready 0.1 to 0.2 ms after its last data. A *Low latency* setting for eye and motion tracking also keeps
   the exposure short.
 - Automatic exposure, gain and white balance of our own, with light colour in Kelvin and *Pick a white spot*.
 - No rolling bands from lamps on 50 or 60 Hz mains, also with fluorescent tubes at fast frame rates.
 - A noise filter that follows the light, and leaves moving things sharp and without a trail.
-- Dark frame subtraction, bias frames and lens shading correction, as in astrophotography, and a calibration for dim light.
+- Dark frames, bias frames and flat frames, as in astrophotography, against stripes, specks and grain that stays in place, and lens shading correction.
 - *Two exposures in turn (HDR)* for windows and lamps in the picture.
 - Contrast, shadows, highlights, gamma, levels, vibrance, LumaSharpen and a camera look, with a live histogram and curve.
 - Several cameras: programs see two at a time, each with its own name and its own settings, also for its microphones. A camera
@@ -35,8 +36,8 @@ turn that off, so nobody else can use one to film you unnoticed.
 ## Install
 
 Get the setup from the [Releases](https://github.com/CeeJayDK/PS3Eye-for-Windows/releases) page, or build it as described
-below. Run it, unplug the camera, plug it in again, and open *PS3 Eye Camera* from the Start menu.
-Everything is explained in the [guide](docs/GUIDE.txt).
+below. Plug the camera in, run the setup, unplug the camera and plug it in again (or restart Windows), and open
+*PS3 Eye Camera* from the Start menu. Everything is explained in the [guide](docs/GUIDE.txt).
 
 The camera uses Windows' own WinUSB driver; the setup only tells Windows to use it. As the package isn't signed by
 Microsoft, the setup makes a certificate on your PC, signs with it once, and deletes its key.
@@ -46,7 +47,7 @@ Microsoft, the setup makes a certificate on your PC, signs with it once, and del
 
 - Tested on one PC, with Windows 10 (64-bit, 22H2) and two cameras. **Windows 11 is not tested yet.**
 - Programs that use only Media Foundation, such as Windows' own Camera app, need a larger driver package
-  (`driver/frameserver`). The setup has a tick box for it: on for 64-bit Windows 10, off for Windows 11 until it is tested.
+  (`driver/frameserver`). The setup installs it on 64-bit Windows 10, and asks first on Windows 11 until it is tested there.
 - The microphone clean-up needs 64-bit Windows.
 - One program at a time can use a camera.
 

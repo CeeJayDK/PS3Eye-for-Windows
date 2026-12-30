@@ -77,6 +77,48 @@ static void arranged(HWND dlg, int width, int height, bool stacked = false) {
     }
 }
 
+// Every setting has a text for the mouse, also on its label and while it is greyed out.
+static void explained(HWND dlg) {
+    static std::vector<HWND> tips;
+    tips.clear();
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND w, LPARAM) { wchar_t c[32]; if (GetClassNameW(w, c, 32) && !wcscmp(c, TOOLTIPS_CLASSW)) tips.push_back(w); return TRUE; }, 0);
+    HWND tabs = FindWindowExW(dlg, nullptr, WC_TABCONTROLW, nullptr);
+    int told = 0, off = 0;
+    for (int t = 0; t < 5; t++) {
+        TabCtrl_SetCurSel(tabs, t);
+        NMHDR n = {tabs, (UINT_PTR)GetDlgCtrlID(tabs), (UINT)TCN_SELCHANGE};
+        SendMessageW(dlg, WM_NOTIFY, n.idFrom, (LPARAM)&n);
+        for (HWND c = GetWindow(dlg, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+            const int id = GetDlgCtrlID(c);
+            if (id < 1000 || id >= 1100 || !IsWindowVisible(c)) continue;
+            RECT r;
+            GetWindowRect(c, &r);
+            wchar_t cls[32];
+            GetClassNameW(c, cls, 32);
+            const bool check = !wcscmp(cls, L"Button");
+            auto text = [&](POINT p) {
+                HWND under = WindowFromPoint(p);
+                ScreenToClient(under, &p);
+                for (HWND w : tips) {
+                    wchar_t s[1000] = L"";
+                    TTHITTESTINFOW h = {under, p, {TTTOOLINFOW_V1_SIZE}};
+                    h.ti.lpszText = s;
+                    if (!SendMessageW(w, TTM_HITTESTW, 0, (LPARAM)&h)) continue;
+                    h.ti.lpszText = s, SendMessageW(w, TTM_GETTEXTW, 1000, (LPARAM)&h.ti);
+                    if (wcslen(s) > 15) return true;
+                }
+                return false;
+            };
+            RECT label = {20, 0, 0, 0};
+            MapDialogRect(dlg, &label), MapWindowPoints(dlg, nullptr, (POINT *)&label, 1);
+            CHECK(text({(r.left + r.right) / 2, (r.top + r.bottom) / 2}) && (check || text({label.left, (r.top + r.bottom) / 2})));
+            told++, off += !IsWindowEnabled(c);
+        }
+    }
+    printf("%d settings explained, %d of them greyed out\n", told, off);
+    CHECK(told > 40 && off >= 3);
+}
+
 static void picture(HWND dlg, const std::wstring &file) {
     RECT r;
     GetClientRect(dlg, &r);
@@ -109,7 +151,7 @@ int wmain(int argc, wchar_t **argv) {
     if (RegOverridePredefKey(HKEY_LOCAL_MACHINE, own) || RegOverridePredefKey(HKEY_CURRENT_USER, own)) return 1;
     WNDCLASSW wc = {0, DefWindowProcW, 0, 0, GetModuleHandleW(nullptr), nullptr, nullptr, nullptr, nullptr, L"paneltest"};
     RegisterClassW(&wc);
-    HWND top = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"paneltest", L"", WS_POPUP, -4000, 0, 2000, 1000, nullptr, nullptr, wc.hInstance, nullptr);
+    HWND top = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"paneltest", L"", WS_POPUP, -4000, 0, 2000, 2400, nullptr, nullptr, wc.hInstance, nullptr);
     Settings start;
     start.autoExposure = 0, start.whiteBalance = kWbManual, start.denoise = 1;  // so that most sliders can move
     saveSettings(start, kEye);
@@ -117,6 +159,7 @@ int wmain(int argc, wchar_t **argv) {
     HWND dlg = CreateDialogParamW(wc.hInstance, MAKEINTRESOURCEW(IDD_APP_PANEL), top, proc, 0);
     ShowWindow(top, SW_SHOWNOACTIVATE);
     arranged(dlg, Panel::kColumn, Panel::kStackedHeight, true);
+    explained(dlg);
     soundGraph();
     HWND second = CreateDialogParamW(wc.hInstance, MAKEINTRESOURCEW(IDD_APP_PANEL), top, wideProc, 0);
     arranged(second, Panel::kWidth, Panel::kHeight);
@@ -178,6 +221,20 @@ int wmain(int argc, wchar_t **argv) {
     set(L"Highlights", 10), s = loadSettings(kEye);
     CHECK(s.highlights == 10 && s.shadows == -30 && s.contrast == 120 && s.pivot < 50);
     set(L"Warmth", 20);
+    // The exposure slider ends at what the mode can do, and what was set for a slower one is kept. Two exposures that don't take turns: grey, but on.
+    set(L"Exposure", 480);
+    Camera::Live now = {300, 0, 128, 128, 128};
+    panel.live(dlg, now, 276);
+    CHECK(SendMessageW(slider(L"Exposure"), TBM_GETPOS, 0, 0) == 276 && SendMessageW(slider(L"Exposure"), TBM_GETRANGEMAX, 0, 0) == 276 && loadSettings(kEye).exposure == 480);
+    panel.live(dlg, now, 508), CHECK(SendMessageW(slider(L"Exposure"), TBM_GETPOS, 0, 0) == 480);
+    HWND two = nullptr;
+    for (HWND c : all) { wchar_t t[64]; GetWindowTextW(c, t, 64); if (!wcsncmp(t, L"Two exposures", 13)) two = c; }
+    SendMessageW(two, BM_SETCHECK, BST_CHECKED, 0), click(two);
+    const auto grey = [&] { return GetPropW(two, L"PS3EyeIdle") != nullptr; };
+    now.turn = Camera::kLong, panel.live(dlg, now, 508), CHECK(!grey());
+    now.turn = Camera::kNoTurn, panel.live(dlg, now, 508), CHECK(!grey());
+    Sleep(1600), panel.live(dlg, now, 508), CHECK(grey() && IsWindowEnabled(two) && SendMessageW(two, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    panel.warn(Panel::kSoundTab, true);  // for the pictures
     // Levels: by hand; on automatic the sliders show what was found and are off, and by hand again they keep it.
     set(L"Black point", 30), set(L"White point", 210), s = loadSettings(kEye);
     CHECK(s.blackPoint == 30 && s.whitePoint == 210 && !s.autoLevels);

@@ -41,7 +41,8 @@ static const Mode kModes[] = {  // the DirectShow filter's list (filter.cpp); th
     {640, 60}, {640, 75}, {640, 50}, {640, 40}, {640, 30}, {640, 15},
     {320, 187}, {320, 150}, {320, 125}, {320, 100}, {320, 90}, {320, 75}, {320, 60}, {320, 30}, {640, 90}, {640, 33}, {320, 225},
     {640, 120}, {640, 100}, {320, 375}, {320, 300}, {320, 250},
-    {640, 60, 360}, {640, 75, 360}, {640, 50, 360}, {640, 30, 360}, {640, 90, 360}, {640, 100, 360}, {640, 120, 360}};
+    {640, 60, 360}, {640, 75, 360}, {640, 50, 360}, {640, 30, 360}, {640, 90, 360}, {640, 100, 360}, {640, 120, 360},
+    {640, 60, 400}, {640, 75, 400}, {640, 50, 400}, {640, 30, 400}, {640, 90, 400}, {640, 100, 400}, {640, 120, 400}};
 
 static HRESULT makeType(const Mode &m, const GUID &sub, IMFMediaType **out) {
     IMFMediaType *t;
@@ -378,7 +379,7 @@ void Stream::dropTokens() {
 }
 
 // Owns the camera while the stream runs: the DirectShow filter's loop (filter.cpp), delivering to MF instead.
-void Stream::run(int w, int rows, int fps, bool nv12) {  // rows: of the picture; 360 is the middle of 480
+void Stream::run(int w, int rows, int fps, bool nv12) {  // rows: of the picture; 360 and 400 are the middle of 480
     DWORD task = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Capture", &task);
     const int h = w * 3 / 4;
@@ -450,7 +451,7 @@ void Stream::run(int w, int rows, int fps, bool nv12) {  // rows: of the picture
                 if (FAILED(buf->Lock(&p, nullptr, nullptr))) { buf->Release(); buf = nullptr; continue; }
                 {
                     const ps3eye::Camera::Live now = cam.live();
-                    proc.setLift(now.total()), proc.setExposure(now.lines, now.turn, now.light, now.own, now.redTimes, now.blueTimes);
+                    proc.setLift(now.total()), proc.setExposure(now.lines, now.turn, now.light, now.own, now.redTimes, now.blueTimes, now.asked());
                 }
                 proc.begin(fmt, p, false, id);
             }
@@ -463,7 +464,7 @@ void Stream::run(int w, int rows, int fps, bool nv12) {  // rows: of the picture
             if (r == h) tasks.frame(bayer, w, h, cam.fps(), &cam);
         };
         if (!buf) { rest(); continue; }
-        const bool done = r >= 0 && proc.shown();
+        const bool done = r >= 0 && proc.shown() && !proc.half();
         if (!qpc) { LARGE_INTEGER q; QueryPerformanceCounter(&q); qpc = q.QuadPart; }
         if (done && nv12) {  // I420 U plane then V plane -> NV12 UV pairs
             const int n = w * rows / 4;

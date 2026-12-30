@@ -285,7 +285,7 @@ bool biasMap(const std::vector<float> &a, const std::vector<float> &b, const std
     return true;
 }
 
-const std::vector<std::pair<int, int>> kDarkModes = {{640, 120}, {640, 100}, {640, 90}, {640, 75}, {640, 60}, {640, 50}, {640, 40}, {640, 33}, {640, 30}, {640, 15},
+const std::vector<std::pair<int, int>> kDarkModes = {{640, 120}, {640, 100}, {640, 90}, {640, 75}, {640, 60}, {640, 50}, {640, 33}, {640, 30}, {640, 15},
     {320, 375}, {320, 300}, {320, 250}, {320, 225}, {320, 187}, {320, 150}, {320, 125}, {320, 100}, {320, 90}, {320, 75}, {320, 60}, {320, 30}};
 
 bool biasWanted(const std::wstring &camera) {
@@ -295,7 +295,7 @@ bool biasWanted(const std::wstring &camera) {
 int captureDark(Camera &cam, int width, int fps, bool all, const std::function<bool(const DarkProgress &)> &progress, bool bias) {
     if (cam.camera().empty()) cam.recognise();
     std::vector<std::pair<int, int>> modes = kDarkModes;
-    const std::pair<int, int> first = {width, Camera::rateFor(width, fps)};
+    const std::pair<int, int> first = {width, darkRate(width, Camera::rateFor(width, fps))};
     if (!all) modes.clear();
     modes.erase(std::remove(modes.begin(), modes.end(), first), modes.end());
     modes.insert(modes.begin(), first);
@@ -386,6 +386,7 @@ int captureDark(Camera &cam, int width, int fps, bool all, const std::function<b
                 int bright = 0;
                 for (float v : mean) bright += v > 25 * 64;
                 if (bright > np / 100) result = kDarkTooBright;
+                else if (!std::all_of(m.black[0], m.black[0] + 4, darkFits)) result = kDarkFailed;
             }
         }
         if (result != kDarkDone) break;
@@ -527,6 +528,7 @@ int capturePixels(Camera &cam, const std::function<bool(const DarkProgress &)> &
 RawStats rawStats(const uint8_t *bayer, int w, int h, const uint8_t (*lift)[4096]) {
     uint8_t one[3][4096];
     if (!lift) { for (auto &l : one) Processor::liftCurve(1, l); lift = one; }
+    RawStats st = {};
     double ySum = 0, dim = 0, wSum = 0, clip = 0, both = 0, n = 0, lr = 0, lb = 0, cw = 0;
     int tops[256] = {}, of[3][256] = {};
     for (int y = 0; y + 1 < h; y += 8)
@@ -549,7 +551,9 @@ RawStats rawStats(const uint8_t *bayer, int w, int h, const uint8_t (*lift)[4096
             double k = G / 255 / (1 + (a * a + c * c) / 0.12);  // near-grey and bright parts count most
             lr += a * k, lb += c * k, cw += k;
         }
-    RawStats st = {wSum ? ySum / wSum : 0, n ? clip / n : 0, cw ? lr / cw : 0, cw ? lb / cw : 0, 255, 255, n ? both / n : 0, {255, 255, 255}, wSum ? dim / wSum : 0};
+    st = {wSum ? ySum / wSum : 0, n ? clip / n : 0, cw ? lr / cw : 0, cw ? lb / cw : 0, 255, 255, n ? both / n : 0, {255, 255, 255}, wSum ? dim / wSum : 0};
+    double sum = 0;
+    for (int c = 255; c >= 0; c--) sum += tops[c], st.over[c] = (float)(sum / (std::max)(n, 1.0));
     for (double over = tops[255]; st.peak > 0 && over <= n * 0.0005;) over += tops[--st.peak];
     for (double over = tops[255]; st.top > 0 && over <= n * 0.002;) over += tops[--st.top];
     for (int c = 0; c < 3; c++) for (double over = of[c][255]; st.peaks[c] > 0 && over <= n * 0.0005;) over += of[c][--st.peaks[c]];
@@ -557,8 +561,8 @@ RawStats rawStats(const uint8_t *bayer, int w, int h, const uint8_t (*lift)[4096
 }
 
 // One odd frame (a flash, a hand, a frame between two settings) moves nothing; the third in a row is believed, all at once.
-bool AutoControl::Wanted::see(double says, double noise, int frames) {
-    const double t = frames, kJerk = 2e-8;  // how much the change itself changes; more follows clouds faster and noise too
+bool AutoControl::Wanted::see(double says, double noise, double t) {
+    const double kJerk = 2e-8;  // how much the change itself changes; more follows clouds faster and noise too
     is += rate * t;
     a += t * (2 * b + t * c) + kJerk * t * t * t / 3, b += t * c + kJerk * t * t / 2, c += kJerk * t;
     const double off = says - is;
@@ -572,6 +576,13 @@ bool AutoControl::Wanted::see(double says, double noise, int frames) {
     is += k * off, rate += m * off;
     c -= m * b, b -= k * b, a -= k * a;
     return true;
+}
+
+bool AutoControl::helps(const RawStats &st, double had, double times, bool on) {
+    auto share = [&](double light) {  // of the picture that is at least so bright, in a frame of the right brightness
+        return (double)st.over[(std::min)((int)lround(Camera::encodedAt((Processor::blackIn + (Camera::linear(250) - Processor::blackIn) * (std::min)(light * had, 1.0)) / 64)), 250)];
+    };
+    return times < 1.05 || share(1 / times) <= share(1) * (on ? kHelpsStill : kHelps);
 }
 
 // Low latency: at most 2 ms of exposure (a picture is on average half its exposure old), the rest is gain.
@@ -613,7 +624,7 @@ void AutoControl::resume(Camera &cam, const Settings &s, const Kept &k, int w, i
     if (s.autoExposure && k.light > 0) {
         const double maxLines = mostLines(lines, fps, s);
         most_ = fmin(fmax(k.most * rate_, 2), maxLines * kMostGain), exposure_ = fmin(fmax(k.light * rate_, 2), most_ * kMostLift), extra_ = k.extra;
-        v.less = k.less;
+        v.less = fps <= kSlow && maxLines > 1.5 * exposure_ ? 0 : k.less;  // they may not help here, see helps()
         divide(v, exposure_ * extra_, most_, w, fps, lines, maxLines, s);
     }
     double rgb[3] = {k.red, k.green, k.blue};
@@ -661,6 +672,9 @@ void AutoControl::frame(const uint8_t *bayer, int w, int h, int fps, Camera &cam
     const double off = log(target / fmax(st.y, 4));
     double wants = log(fmax(made_, 1) / extra_) + 1.7 * off;  // the codes grow with about the light to the power 0.6
     if (isLong) { long_ = st, longLight_ = l.light, longWants_ = wants, haveLong_ = true; return; }
+    // Never by the darker one alone because the long one before it was dropped or came too soon: in dim light it can say 1.5 times as much
+    // light as there is, and at 120 fps the exposure went down and up again for as long as pictures were dropped (30 December).
+    if (l.turn == Camera::kShort && !haveLong_ && tick_ < 12) return;
     // Up to 3.5 times too much light the long one has room for what `dim` tells apart. The two differ by up to 7 %, so it goes over
     // from one to the other little by little, or the exposure would jump to and fro at the border (28 December).
     if (const double part = haveLong_ && l.turn == Camera::kShort ? fmin(fmax(3.5 - longLight_, 0), 1) : 0; part > 0)
@@ -679,7 +693,7 @@ void AutoControl::frame(const uint8_t *bayer, int w, int h, int fps, Camera &cam
         // too: above 6 % of the picture; between 2 and 6 % hold, so that it doesn't swing.
         const double was = most_ = most_ > 0 ? fmin(most_, maxLines * kMostGain) : maxLines * kMostGain;
         // While two exposures, or two further apart, have room for them, it isn't needed.
-        const bool room = Camera::takesTurns(s, fps) && v.less < 8 && (l.turn || !v.less);
+        const bool room = Camera::takesTurns(s, fps) && v.less < 8 && (l.turn || !v.less) && !vain_;
         blown_ = st.clipped > 0.06 && !room ? blown_ + 1 : 0;
         if (blown_ > 2) most_ = fmax(2, fmin(most_, exposure_) * 0.9);
         else if (st.clipped < 0.02) most_ = fmin(maxLines * kMostGain, most_ * 1.05);
@@ -703,21 +717,27 @@ void AutoControl::frame(const uint8_t *bayer, int w, int h, int fps, Camera &cam
         // Two exposures only where something is brighter than white: else one has less noise, and no stripes (up to 0.5 codes of the
         // sensor's at 120 fps). The long one has all the light there is, so no more than that.
         if (Camera::takesTurns(s, fps)) {
-            const bool on = l.turn == Camera::kShort;
+            const bool on = l.turn == Camera::kShort, help = fps > kSlow || helps(st, l.exposure * gainOf(l.gain) * l.light / exposure_, maxLines / exposure_, on);
+            vain_ = !help;
             // How much darker the darker one is: as little as shows the brightest parts. More gain than 1x is given up freely, and up to
             // kHdrLess the exposure too; from there on it has to be worth the noise, so more than a small lamp, and with more than one colour
             // blown out, as one of three can be made up (Processor::rebuild).
             static const int kSteps[] = {2, 3, 4, 6, 8};
             int at = 0, to = v.less;
             while (at < 4 && kSteps[at] < v.less) at++;
-            if (!on) { if (!v.less && st.peak >= 250 && extra_ < 1.05) to = Camera::kHdrLess; }
+            if (!help) to = 0;
+            else if (!on) { if (!v.less && st.peak >= 250 && extra_ < 1.05) to = Camera::kHdrLess; }
             else if (st.peak >= 250) {
                 if (at < 4 && l.light * v.less < 1.4 && (l.own > 1 || v.less < Camera::kHdrLess || st.both > 0.005)) to = kSteps[at + 1];
-            } else if (const double there = fmax(light(st.peaks[0]), fmax(light(st.peaks[1]) * l.redTimes, light(st.peaks[2]) * l.blueTimes)) / l.light; there < 0.85 * light(250)) to = 0;
+            } else if (const double there = fmax(light(st.peaks[0]), fmax(light(st.peaks[1]) * l.redTimes, light(st.peaks[2]) * l.blueTimes)) / l.light; there < 0.85 * light(250)) {
+                // Unless the long one burns out with hardly more light than one exposure would have: at 120 fps some pixels do from a
+                // tenth less light, and it went on and off for ever.
+                if (long_.peak < 250 || longLight_ > 1.3) to = 0;
+            }
             else if (at > 0 && there < 0.75 * light(250) * kSteps[at - 1]) to = kSteps[at - 1];
             if ((to > v.less) != up_) calm_ = 0, up_ = !up_;
             calm_ = to != v.less ? calm_ + 1 : 0;
-            if (calm_ >= (up_ ? 3 : 20)) v.less = to, calm_ = 0;
+            if (calm_ >= (up_ ? 3 : (std::min)((std::max)(fps / 3, 3), 20))) v.less = to, calm_ = 0;
             if (v.less) more = 1;
         }
         const double goal = fmax(fmin(exposure_ * fmin(more, kMostExtra), most_) / exposure_, 1);  // the sensor's, not only lifted
@@ -726,20 +746,25 @@ void AutoControl::frame(const uint8_t *bayer, int w, int h, int fps, Camera &cam
             divide(v, exposure_ * extra_, most_, w, fps, lines, maxLines, s);
         }
     }
-    if (awb) {  // average the error (updates every 3 frames), start correcting above 3 %, hold under 1 %
-        const double avg = 0.05 + 0.45 * s.wbSpeed / 100;  // speed 50: 0.275, about 0.2 s at 60 fps; 1: about 2 s
-        lr_ += (st.logR - lr_) * avg, lb_ += (st.logB - lb_) * avg;
-        double err = fmax(fabs(lr_), fabs(lb_));
-        wbMoving_ = err > 0.03 || (wbMoving_ && err > 0.01);
-    }
-    if (awb && (wbMoving_ || sent_.red < 0)) {  // < 0: the sensor starts with gains of its own, which the dark correction doesn't know
-        const double step = 0.1 + 0.4 * s.wbSpeed / 100;  // share of the error corrected per update
-        r_ *= exp(-step * lr_), b_ *= exp(-step * lb_);
-        lr_ *= 1 - step, lb_ *= 1 - step;  // the error the change removes, so the average doesn't push on with stale frames
-        r_ = fmin(fmax(r_, g_ * 0.25), g_ * 4), b_ = fmin(fmax(b_, g_ * 0.25), g_ * 4);
-        double sc = fmin(128 / g_, fmin(255 / r_, Camera::kMaxBlue / b_));  // green near 128, none over its limit
-        r_ *= sc, g_ *= sc, b_ *= sc;
-        v.red = (int)lround(r_), v.green = (int)lround(g_), v.blue = (int)lround(b_);
+    if (awb) {
+        // What gains each frame was made with is known, so it tells the gains the scene asks for, whenever it was taken; a Kalman filter makes the
+        // best of them. Corrected from where the error is surely over 1 % (until December 30: 3 %, which left a tint that depended on where it
+        // came from), and then to the end. The codes grow with about the light to the power 0.6. Time in 60ths of a second.
+        const double t = passed * 60.0 / fps, was = l.green > 0 ? l.green : g_, slow = 50.0 / (std::max)(s.wbSpeed, 1);
+        const double red = log((l.green > 0 ? l.red : r_) / was), blue = log((l.green > 0 ? l.blue : b_) / was);
+        auto noise = [&](double err) { return 0.0001 * slow * slow + 0.03 * err * err; };
+        wantsRed_.see(red - kColourBy * st.logR, noise(st.logR), t), wantsBlue_.see(blue - kColourBy * st.logB, noise(st.logB), t);
+        const double lr = wantsRed_.is - log(r_ / g_), lb = wantsBlue_.is - log(b_ / g_), sure = sqrt((std::max)(wantsRed_.a, wantsBlue_.a));
+        const double err = fmax(fabs(lr), fabs(lb));
+        wbMoving_ = err > 0.01 + sure || (wbMoving_ && err > 0.003);
+        if (wbMoving_ || sent_.red < 0) {  // < 0: the sensor starts with gains of its own, which the dark correction doesn't know
+            const double step = 1 - pow(0.9 - 0.4 * s.wbSpeed / 100, t / 3);  // share of the error corrected per update
+            r_ *= exp(step * lr), b_ *= exp(step * lb);
+            r_ = fmin(fmax(r_, g_ * 0.25), g_ * 4), b_ = fmin(fmax(b_, g_ * 0.25), g_ * 4);
+            double sc = fmin(128 / g_, fmin(255 / r_, Camera::kMaxBlue / b_));  // green near 128, none over its limit
+            r_ *= sc, g_ *= sc, b_ *= sc;
+            v.red = (int)lround(r_), v.green = (int)lround(g_), v.blue = (int)lround(b_);
+        }
     }
     if (kel) {
         double k[3];

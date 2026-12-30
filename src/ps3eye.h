@@ -117,8 +117,9 @@ public:
     // asked for, and what its red and blue are to be multiplied by then.
     enum Turn { kNoTurn, kLong, kShort };
     static constexpr int kHdrLess = 4;  // how much darker the darker frame is without automatic exposure
-    static bool takesTurns(const Settings &s, int fps) { return s.hdr && !s.lowLatency && fps <= 250; }  // over that one frame in ten had its exposure written too late (measured 26 December)
-    struct Live { int exposure, gain, red, green, blue; float lift = 1, reserve = 1; int lines = 0, turn = kNoTurn; float light = 1, own = 1, redTimes = 1, blueTimes = 1; float total() const { return lift * reserve; } };
+    // Over 250 one frame in ten had its exposure written too late (measured 26 December). Whether they help in this light: AutoControl::helps.
+    static bool takesTurns(const Settings &s, int fps) { return s.hdr && !s.lowLatency && fps <= 250; }
+    struct Live { int exposure, gain, red, green, blue; float lift = 1, reserve = 1; int lines = 0, turn = kNoTurn; float light = 1, own = 1, redTimes = 1, blueTimes = 1; float total() const { return lift * reserve; } float asked() const { return (float)(exposure * gainOf(gain)); } };
     // The sensor measures up to twice the light that is white at colour gain 128, and cuts off what is over that (measured 25 December).
     // So all three are turned down until green, half of the pixels, just reaches white. A red or blue whose register is under 64 ends
     // before white: from there it follows its green neighbours (followGreen), so what is blown out turns white and gets no fringe.
@@ -193,6 +194,7 @@ private:
         struct { uint64_t from; int lines; float between; } sent[16] = {};  // between: the light (lines x gain) that tells the two kinds apart
         struct { uint64_t from; int step; uint32_t wb; } gains[16] = {};
         int n = 0, m = 0;
+        struct { int step; uint32_t wb; } due[2] = {};  // the gains that go with the lines last written for a long and a short one
     } turns_;  // under shownLock_
     static constexpr uint32_t kWbBits = 0xFFFFFF00, kWbDark = 64u << 8 | 64u << 16 | 64u << 24;
     void writeGain(int step);
@@ -208,10 +210,13 @@ private:
     static constexpr int kBlackFrames = 64;
     struct BlackMean { uint8_t seen[4][kBlackFrames]; int n, odd; uint64_t at; } black_[256] = {};  // by gain step | blue boost << 7
     static constexpr int kBlackLife = 1800000, kBlackAuto = -1, kBlackLoose = -2;  // ms; loose: held as it was when the gain changed
+    uint8_t longer_ = 0;                     // this mode's Rate::longer
     std::atomic<int> heldBlack_{kBlackAuto};  // whose offsets the sensor holds
     int learning_ = kBlackAuto;               // whose offsets are being averaged
     bool blackDue() const;
     void holdBlack(int key);
+    void gainSettled();
+    template <class F> uint64_t inPicture(uint64_t id, F what);
     void freeBlack();
     void scan(const uint8_t *data, int len, int64_t qpc);
     void add(int type, const uint8_t *data, int len, int64_t qpc);
@@ -260,6 +265,7 @@ private:
     bool evenUse_ = false;                   // for this frame
     int darkNow_ = 0;  // two exposures in turn each have theirs
     std::atomic<bool> darkOn_{false};
+    std::atomic<uint64_t> keyFrom_{0};  // the first picture with its gain
     std::atomic<uint64_t> liveKey_{0};  // darkOffsetsFor's key, as the sensor has them
     int liveLines_ = 0, liveStep_ = 0;  // exposure, and the sensor's gain (with two exposures not live_.gain); with setLock_ held
     bool wide_ = false;                 // the bridge takes the pixels in two at a time

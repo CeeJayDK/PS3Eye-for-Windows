@@ -68,13 +68,15 @@ static const uint8_t bridge_2k[][2] = {{0x1c, 0x00}, {0x1d, 0x00}, {0x1d, 0x02},
 // which showed as grain: 9.5 codes at 112 fps against 0.8 with 15 (measured 26 December). The slower clocks don't need it.
 static const uint8_t kUsualCurrent = 0x10, kFastCurrent = 0xF0;
 
-struct Rate { uint16_t fps; uint8_t r11, r0d, re5; bool wide; };
+struct Rate { uint16_t fps; uint8_t r11, r0d, re5; bool wide; uint8_t longer = 0; };  // longer: clocks added to a row's 784
 // The PLL (r0d bits 7:6: 1, 4, 6, 8x) sets the dark stripes: 4x gives the fewest where it reaches the rate (measured).
 // Dark frames belong to a clock: change kDarkName in settings.cpp with any clock below.
+// 40 at 640 x 480 is 50's with longer rows, and has its dark frames: a clock of its own gave yellow and blue rings around a lamp, as the
+// colours of the longer of two exposures were up to 10 % off (measured 30 December).
 // The fast ones (wide) also need more reference current in the sensor (kFastCurrent). 150 at 640 x 480 never arrives: its rows come
 // faster than USB takes them.
 static const Rate rate_vga[] = {
-    {120, 0x00, 0xc1, 0x04, true}, {100, 0x00, 0x41, 0x02, true}, {90, 0x00, 0x81, 0x04, true}, {75, 0x00, 0x41, 0x03}, {60, 0x00, 0x41, 0x04}, {50, 0x01, 0x41, 0x02}, {40, 0x02, 0xc1, 0x04},
+    {120, 0x00, 0xc1, 0x04, true}, {100, 0x00, 0x41, 0x02, true}, {90, 0x00, 0x81, 0x04, true}, {75, 0x00, 0x41, 0x03}, {60, 0x00, 0x41, 0x04}, {50, 0x01, 0x41, 0x02}, {40, 0x01, 0x41, 0x02, false, 196},
     {33, 0x02, 0x41, 0x02}, {30, 0x01, 0x41, 0x04}, {25, 0x00, 0x01, 0x02}, {20, 0x04, 0x41, 0x02}, {15, 0x09, 0x81, 0x02},
     {10, 0x09, 0x41, 0x02}, {8, 0x02, 0x01, 0x02}, {5, 0x04, 0x01, 0x02}, {3, 0x06, 0x01, 0x02},
     {2, 0x09, 0x01, 0x02}};
@@ -96,7 +98,7 @@ int Camera::rateFor(int width, int fps) { return findRate(width, fps).fps; }
 double Camera::exactRate(int width, int fps) {
     static const int pll[] = {1, 4, 6, 8};
     const Rate &r = findRate(width, fps);
-    return (width == 640 ? 75.0 : 187.5) * pll[r.r0d >> 6] / ((r.r11 + 1) * (r.re5 + 1));
+    return (width == 640 ? 75.0 : 187.5) * pll[r.r0d >> 6] / ((r.r11 + 1) * (r.re5 + 1)) * 784 / (784 + r.longer);
 }
 std::vector<int> Camera::rates(int width) {
     std::vector<int> v;
@@ -246,6 +248,7 @@ bool Camera::start(int width, int fps) {
         wide_ = r.wide;
         sccbWrite(0x11, r.r11);
         sccbWrite(0x0d, r.r0d);
+        sccbWrite(0x2b, longer_ = r.longer);
         sccbWrite(0x4f, r.wide ? kFastCurrent : kUsualCurrent);
         regWrite(0xe5, r.re5);
         fps_ = r.fps;
@@ -293,7 +296,8 @@ bool Camera::start(int width, int fps) {
         std::lock_guard<std::mutex> lk(frameLock_);
         building_ = 0, ready_ = held_ = -1;
         buildId_ = readyId_ = doubtful_ = 0;
-        takenId_ = begunId_ = fps_ >= 25;  // the first picture after waking up is often black
+        // The first picture after waking up is often black; at 320 x 240 with any gain the third is too dark too, up to by half.
+        takenId_ = begunId_ = w_ == 320 && fps_ >= 15 ? 3 : fps_ >= 25;
         buildRows_ = -1;
     }
     len_ = lastPts_ = 0;
@@ -305,7 +309,8 @@ bool Camera::start(int width, int fps) {
     began_ = GetTickCount64();
     WinUsb_ResetPipe(usb_, bulkEp_);  // libusb_clear_halt in the original
     reader_ = std::thread(&Camera::readLoop, this);
-    streaming_ = true;
+    { std::lock_guard<std::mutex> lk(setLock_); streaming_ = true; }
+    setCv_.notify_all();  // turnLoop, or the first half a second has one exposure only
     return true;
 }
 
@@ -674,8 +679,8 @@ void Camera::stepAside() {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     std::lock_guard<std::recursive_mutex> u(usbLock_);
-    sccbWrite(0x2b, (uint8_t)(40 + now.QuadPart % 61));  // clocks added to each row
-    sccbWrite(0x2b, 0);
+    sccbWrite(0x2b, (uint8_t)(std::min)(longer_ + 40 + (int)(now.QuadPart % 61), 255));  // clocks added to each row
+    sccbWrite(0x2b, longer_);
 }
 
 void Camera::controlLoop() {
@@ -768,6 +773,17 @@ uint64_t Camera::midFrame(uint64_t id) {
     return buildId_;
 }
 
+// Does something with the sensor while picture `id` or a later one is read out; turnLoop may have the bus until too late. Gives which one.
+template <class F> uint64_t Camera::inPicture(uint64_t id, F what) {
+    for (;; id++) {
+        id = midFrame(id);
+        std::lock_guard<std::recursive_mutex> u(usbLock_);
+        { std::lock_guard<std::mutex> f(frameLock_); if ((buildId_ != id || buildRows_ >= h_ * 3 / 4) && !dead_ && !quitControl_) continue; }
+        what();
+        return id;
+    }
+}
+
 void Camera::frameEnd() {
     std::unique_lock<std::mutex> f(frameLock_);
     const uint64_t id = readyId_;
@@ -790,6 +806,13 @@ void Camera::freeBlack() {
     for (BlackMean &b : black_) b = {};
 }
 
+// Waits until pictures have had the gain in liveKey_ for three frames, which the sensor's black needs. While two exposures take turns, a
+// gain waits for its rows, so it comes up to three pictures later than publishLive was told.
+void Camera::gainSettled() {
+    const uint64_t to = keyFrom_ + (turnsOn_ ? 6 : 3);
+    for (int i = 0; i < 12 && lastFrame() < to && !dead_ && !quitControl_; i++) frameEnd();
+}
+
 void Camera::holdBlack(int key) {
     BlackMean &b = black_[key];
     if (b.n >= kBlackFrames && GetTickCount64() - b.at > kBlackLife) b = {};  // the sensor warms up
@@ -798,18 +821,21 @@ void Camera::holdBlack(int key) {
             planAgain();  // no gains in turn meanwhile
             if (heldBlack_ != kBlackAuto) {
                 for (int i = 0; i < 3; i++) frameEnd();  // see writeGain
-                sccbWrite(0x3e, 0xf3), heldBlack_ = kBlackAuto;
+                inPicture(0, [&] { sccbWrite(0x3e, 0xf3); });  // between two, one picture came out up to twice as bright (30 December)
+                heldBlack_ = kBlackAuto;
             }
-            for (int i = 0; i < 3; i++) frameEnd();  // the new gain and the first estimates
+            gainSettled();
+            for (int i = 0; i < 3; i++) frameEnd();  // the first estimates
             learning_ = key;
         }
         uint8_t o[4];
         uint64_t at = midFrame(0);
         for (int c = 0; c < 4; c++) {
             // The offsets are set just before the picture, while the covered rows are read. A reading then is wrong, and now and then
-            // made a whole picture black. The four take 2 ms, too long for one picture at the highest rates.
-            if (!c || fps_ > 150) at = midFrame(at + 1);
-            o[c] = sccbRead((uint8_t)(0x35 + c));
+            // made a whole picture black. The four take 2 ms, too long for one picture at the highest rates, and with turnLoop's writes
+            // in the same picture from about 120 fps up (30 December: one in seven dark until black was held).
+            if (!c || fps_ > (turnsOn_ ? 75 : 150)) at = midFrame(at + 1);
+            at = inPicture(at, [&] { o[c] = sccbRead((uint8_t)(0x35 + c)); });
         }
         if (key != (int)(liveKey_ & 255)) return;
         if (o[0] == 0x80 || o[1] == 0x80 || o[2] == 0x80 || o[3] == 0x80) { if (++b.odd < 200) return; }  // read in between: not set yet
@@ -820,8 +846,13 @@ void Camera::holdBlack(int key) {
     // Held first, as it is, then the offsets: at 250 fps the five writes often took longer than what was left of a picture, and the sensor
     // began to set black anew in between. That was held then: up to 16 codes too low, so blue was gone (28 December: 9 of 18 times).
     if (heldBlack_ == kBlackAuto) {
-        midFrame(0);
-        sccbWrite(0x3e, 0x70), heldBlack_ = kBlackLoose;  // with bits 0 and 1 both set the offsets would not stay
+        // Something of the sensor's own is held along with them, and it needs these after a new gain: held too early, all was 17 codes too
+        // bright from then on (4x, 30 December).
+        gainSettled();
+        learning_ = key;
+        if (key != (int)(liveKey_ & 255)) return;
+        inPicture(0, [&] { sccbWrite(0x3e, 0x70); });
+        heldBlack_ = kBlackLoose;  // with bits 0 and 1 both set the offsets would not stay
     }
     const uint64_t at = midFrame(midFrame(0) + 1);
     auto waits = [&] {  // for turnLoop's writes of this frame, which would come too late after these
@@ -875,6 +906,8 @@ void Camera::startTurns(const Plan &p, int lines, int step) {
             turns_.n = turns_.m = 1, turns_.sent[0] = {0, lines, 0}, turns_.gains[0] = {0, step, turns_.wb[0]}, turns_.ending = false;
         }
         turns_.wb[1] = p.colours ? kWbDark : 0;
+        // The first still has the lines from before, so the long one's gains, whichever it is: a dark one on its own is mostly noise.
+        if (!turnsOn_) turns_.due[0] = turns_.due[1] = {turns_.step[0], turns_.wb[0]};
         turnsOn_ = true;
     }
     setCv_.notify_all();
@@ -921,6 +954,7 @@ void Camera::turnLoop() {
         }
         if (!last || id % 1000 == 0) bad = badFrames;
         if (badFrames - bad > 8) colours_ = false;
+        if (w_ == 320 && id < 5) { last = id; continue; }  // its black is wrong until then (see writeGain), which counts many times in a short one
         std::lock_guard<std::recursive_mutex> u(usbLock_);
         int lines, had, step, hadStep;
         uint32_t wb, hadWb;
@@ -933,11 +967,13 @@ void Camera::turnLoop() {
             hadStep = turns_.gains[(turns_.m - 1) & 15].step, hadWb = turns_.gains[(turns_.m - 1) & 15].wb;
             lines = ending || id % 2 == 0 ? frameLines() - 2 : turns_.shortLines;  // the frame after next: even ones are long
             const int k = !ending && id % 2 == 0;                                  // the next frame
-            step = turns_.step[k], wb = turns_.wb[k && turns_.wb[1]];
+            step = turns_.due[k].step, wb = turns_.due[k].wb;  // its lines were written a frame ago: gains of a newer plan made it up to 3.5 times too dark (30 December)
+            const int then = !ending && id % 2;
+            turns_.due[then] = {turns_.step[then], turns_.wb[then && turns_.wb[1]]};
             const double green = turns_.wb[1] ? 64.0 / (std::max)((int)(turns_.wb[0] >> 16 & 255), 1) : 1;
             between = (float)sqrt((frameLines() - 2) * gainOf(turns_.step[0]) * turns_.shortLines * gainOf(turns_.step[1]) * green);
         }
-        if (step != hadStep) sccbWrite(0x00, gainReg(step));  // first, as they are due sooner
+        if (step != hadStep) writeGain(step);  // first, as they are due sooner
         for (int c = 0; c < 3; c++) if (const uint8_t v = (uint8_t)(wb >> (8 + 8 * c)); v != (uint8_t)(hadWb >> (8 + 8 * c))) sccbWrite((uint8_t)(c == 2 ? 0x01 : 0x02 + c), v);
         bool late;
         { std::lock_guard<std::mutex> f(frameLock_); late = buildId_ != id; }
@@ -1012,7 +1048,9 @@ void Camera::setLiveManual(const Settings &s) {
 
 void Camera::publishLive(uint64_t from, bool turned) {
     live_.lines = liveLines_;
+    const int before = (int)(liveKey_ & 255);
     liveKey_ = (uint64_t)(liveLines_ & 0xFFFF) << 32 | (uint32_t)liveStep_ | wbKey_;
+    if (!from || (int)(liveKey_ & 255) != before) keyFrom_ = from;
     std::lock_guard<std::mutex> lk(shownLock_);
     if (shown_.size() >= 16) shown_.erase(shown_.begin());
     shown_.push_back({from, live_, liveKey_, turned || turnsOn_});

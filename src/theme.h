@@ -21,6 +21,9 @@ RECT placeBar(HWND top);  // on WM_SIZE. Returns the free part, between the titl
 int barButtonWidth(HWND top);            // with the space after it
 void placeButton(HWND button, int x);    // a barButton of the program's own
 void tip(HWND control, const wchar_t *text);  // a text that shows while the mouse rests on it
+HWND tips(HWND owner);  // for many of them, which can be turned off together (TTM_ACTIVATE)
+void tip(HWND tips, HWND control, const wchar_t *text, const RECT *part = nullptr);  // part: only there, in the control's coordinates
+void idle(HWND checkBox, bool on);    // looks greyed out, but can still be clicked: it is on and does nothing now
 void warn(HWND tabs, int i, bool on);  // a warning sign before this tab's name
 void barTabs(HWND tabs, int width);  // this tab control stands in the bar, as a browser's tabs do
 bool barMessage(HWND top, UINT msg, WPARAM wp, LPARAM lp, LRESULT &result);  // true: done with it
