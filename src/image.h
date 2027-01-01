@@ -95,6 +95,8 @@ public:
     // id: counts up by one per camera frame, so that the light's phase is right after frames nobody asked for; 0: not known.
     void begin(Format f, uint8_t *out, bool bottomUp, uint64_t id = 0);
     bool rows(const uint8_t *bayer, int ready);
+    float blackUnsure[3] = {};  // how far red's, green's and blue's black may be off, in linear codes: then it is found in the picture, see findBlack. 0: it isn't off. From the thread that calls begin()
+    const float (&blackOff() const)[3] { return blackOff_; }
     bool onlySharpening = false;  // the picture is what LumaSharpen adds, 4 times as strong on grey, as its show_sharpen. From the thread that calls begin()
     static void curve(const Settings &s, uint8_t lut[3][256]);  // the picture adjustments for red, green and blue
     // The black and white point in use, found or set (Settings::blackPoint). From the streaming thread.
@@ -191,7 +193,17 @@ private:
     double lift_ = 0;  // 0: setLift not called yet
     int steep_[256] = {};  // raw codes by which a pixel changes per unit of its light's relative change, Q8; the changes are small (a tenth), so straight
     uint16_t liftLut_[kFineN + 1];     // by brightness in 1/16 codes, to 1/256 codes
-    void liftRow(const uint16_t *in, uint16_t *out, int w) const;  // w_ pixels in 1/256 codes, between the steps in a straight line
+    uint16_t lifted_[2][2][kFineN + 1];  // the same by Bayer position, with what averaging made too dark and black's own error put right
+    float liftedFor_[2][2][9] = {};    // the noise and that error it was worked out for
+    bool relift_ = true;               // liftLut_ is new
+    void findLifted(bool averaged);
+    void liftRow(const uint16_t *in, uint16_t *out, int w, int y) const;  // pixels of row y in 1/256 codes, between the steps in a straight line
+    // See findBlack: the light of 20 x 15 cells of the picture by colour, over about a second; and how far black is off (linear codes)
+    struct Dim { uint32_t sum[3]; float mean[3]; } dims20_[300] = {};
+    int dimRows_ = 0, dimFrames_ = 0;
+    float blackOff_[3] = {};
+    void addDims(const uint8_t *bayer, int from, int to);
+    void findBlack();
     int widened_ = 0;                  // rows done by widen()
     uint8_t from_[256];                // the brightness that was lifted to this one, and how much steeper it became
     float steeper_[256];

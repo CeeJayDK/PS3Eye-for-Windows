@@ -1178,7 +1178,7 @@ void showInfo() {
         std::lock_guard<std::mutex> lk(g_pic.lock);
         stacked = g_pic.stacked, strength = g_pic.strength, l = g_pic.live, have = g_pic.haveLive, w = g_pic.w, h = g_pic.h, fps = g_pic.fps, src = g_pic.source;
     }
-    if (have) g_panel.live(g_panelDlg, l, w == 320 ? 276 : 508);
+    if (have) g_panel.live(g_panelDlg, l, w == 320 ? 276 : 508, l.squeezed && w == 640 && fps == Camera::kSqueezedOnly);
     if (fps > 0) g_panel.strength(g_panelDlg, strength);
     const Settings s = loadSettings(g_shownIs);
     const double frameMs = 1000.0 / (std::max)(fps, 1), expMs = fmin(frameMs, l.exposure * frameMs / (w == 320 ? 278 : 510));  // a frame at most

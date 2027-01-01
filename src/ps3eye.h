@@ -19,9 +19,11 @@ namespace ps3eye {
 
 // Dark frame offsets for gain, white balance and exposure `key` (gain | blue boost << 6 | red << 8 | green << 16 | blue << 24 |
 // exposure lines << 32): per pixel, what to take away from Camera::linear's value (Q6) so that black comes out at kBlackIn.
-void darkOffsetsFor(const DarkMaps &m, uint64_t key, int16_t *off, double left = 1);  // left: the share of the pattern to take away
-double patternCodes(const DarkMaps &m);
-double patternLeft(double codes, int w);
+std::vector<uint32_t> hotPixels(const DarkMaps &m);
+void fillHot(uint8_t *p, int w, const std::vector<uint32_t> &hot, size_t &at, uint32_t ready);  // from `at` on, those whose neighbours are there
+void darkOffsetsFor(const DarkMaps &m, uint64_t key, int16_t *off, const float (*steps)[64] = nullptr);  // steps: see squeezeDark
+void squeezeDark(int16_t *off, int w, int h, const int black[4], const float steps[2][64], const double noise[2]);  // noise: codes, by table
+constexpr double kDarkNoise = 0.55;  // of one dark frame without gain, in codes, white balance even
 // Q6. Frames keep black at 16 of 256: noise goes both ways, and with black near 0, where the sensor puts it by itself, 15 % of the
 // dark pixels were cut off at 0 at 4x gain, which made the dark parts brighter and coloured (measured 24 December). The last step before
 // the picture (Processor::setLift) brings it down to 2.3, code 8.
@@ -85,7 +87,9 @@ public:
     const uint8_t *beginFrame(uint64_t *id, DWORD timeoutMs);
     int waitRows(uint64_t id, int rows, int64_t *qpc, DWORD timeoutMs);
 
-    static constexpr int16_t kFlatBlack[2] = {1168, 1250};  // two cameras' black level with kBlackTarget, at gain 0 and 63 (Q6)
+    // Two cameras' black level with kBlackTarget at gain 0, and at the highest (Q6, 1 January 2027): lower the faster the rows are read.
+    static constexpr int16_t kFlatBlack = 1168;
+    static int16_t flatBlackHigh(int w, int fps) { return w == 640 ? (fps >= 130 ? -64 : fps >= 110 ? 576 : fps >= 90 ? 950 : 1250) : fps > 300 ? 510 : fps > 225 ? 850 : 1250; }
     static int rateFor(int width, int fps);  // the rate start() would use
     static double exactRate(int width, int fps);  // the same with its fraction (33 is 33.3)
     static std::vector<int> rates(int width);  // every frame rate the camera has at this width, fastest first
@@ -169,6 +173,11 @@ public:
     static constexpr int kMostStep = 79, kFastMostStep = 48;
     int mostStep() const { return wide_ ? kFastMostStep : kMostStep; }  // of the mode start() was given
     static constexpr int kBlackTarget = 0x88, kBlackCapture = 0x98;  // capture: high enough that no noise is cut off at 0
+    // The fast rates' pattern is seven times as strong and their black lower: at 8x one dark sample in ten was cut off at 0, and the dark frames no longer fitted
+    // what was left (1 January 2027: 0.7 to 1.2 codes wrong, lifted eightfold; with this target nothing to be seen). It costs the brightest 6 %.
+    // shortcut: the other rates by hand at more than 4x cut off noise as well, raise it there too if somebody uses that.
+    static constexpr int kFastBlackTarget = 0x90, kBlackRaise = 998;  // and how much higher black is with it (Q6, white balance even)
+    int blackRaise() const { return wide_ ? kBlackRaise : 0; }  // of the mode start() was given; dark files have black without it
 
 private:
     void regWrite(uint16_t reg, uint8_t val);
@@ -276,13 +285,14 @@ private:
     // Dark frames for the streaming mode, and per-pixel offsets for the gain and white balance in use: built by the
     // reader thread when a frame starts with other values than last time, subtracted as the frame's bytes arrive.
     DarkMaps dark_;
-    double darkCodes_ = 0;  // its patternCodes
     DarkMaps flat_;  // without dark frames: the black level alone; its pattern is empty
     bool usual_ = false;  // dark_ is the pattern every PS3 Eye has (dark-default.h)
     int mostRed_ = 256, mostBlue_ = 256;  // followGreen's, of this frame
     uint32_t followed_ = 0;               // up to here
+    std::vector<uint32_t> hot_;           // pixels so hot that the dark frame says nothing about them, and the next one to fill
+    size_t hotAt_ = 0;
     bool darkLoaded_ = false, darkUse_ = false;
-    struct DarkOff { std::vector<int16_t> off; uint64_t key = ~0ull; bool maps = false; EvenPixels even; } darkOff_[2];  // Q6, see darkOffsetsFor; maps: of dark_, not flat_
+    struct DarkOff { std::vector<int16_t> off; uint64_t key = ~0ull; bool maps = false; float squeeze = 0; EvenPixels even; } darkOff_[2];  // Q6, see darkOffsetsFor; maps: of dark_, not flat_
     std::vector<int8_t> pixelsBy_;  // see spreadPixels; empty: no calibration
     bool evenUse_ = false;                   // for this frame
     int darkNow_ = 0;  // two exposures in turn each have theirs

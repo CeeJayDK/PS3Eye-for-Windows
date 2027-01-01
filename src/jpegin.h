@@ -56,6 +56,12 @@ public:
         }
         return row_ * 8;
     }
+    // The steps of the camera's encoder, by table (brightness, colour) and frequency, for a transform that keeps the size. False: none yet, or so fine that
+    // nothing is lost.
+    bool steps(float out[2][64]) const {
+        for (int k = 0; k < 64; k++) out[0][k] = q_[0][k] * 8 / scale(k), out[1][k] = q_[1][k] * 8 / scale(k);
+        return !tables_.empty() && !fine_;
+    }
     size_t bytes() const { return data_.size(); }
 
 private:
@@ -80,6 +86,11 @@ private:
         static const uint8_t z[64] = {0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
                                       35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
         return z;
+    }
+
+    static float scale(int k) {  // the inverse transform's own
+        static const double s[8] = {1, 1.387039845, 1.306562965, 1.175875602, 1, 0.785694958, 0.541196100, 0.275899379};
+        return (float)(s[k >> 3] * s[k & 7]);
     }
 
     bool header() {  // false: not all here yet, or bad_
@@ -114,8 +125,7 @@ private:
             if (kind == 0xdb) while (p < e) {
                 const int id = *p++;
                 if (id > 1 || e - p < 64) return false;
-                static const double s[8] = {1, 1.387039845, 1.306562965, 1.175875602, 1, 0.785694958, 0.541196100, 0.275899379};  // the inverse transform's own scale
-                for (int k = 0; k < 64; k++) q_[id][zigzag()[k]] = (float)(p[k] * s[zigzag()[k] >> 3] * s[zigzag()[k] & 7] / 8);
+                for (int k = 0; k < 64; k++) q_[id][zigzag()[k]] = (float)(p[k] * scale(zigzag()[k]) / 8);
                 fine_ = p[0] == 1 && (id == 0 || fine_), got[id] = true, p += 64;
             } else if (kind == 0xc0) {
                 static const uint8_t parts[] = {3, 1, 0x21, 0, 2, 0x11, 1, 3, 0x11, 1};

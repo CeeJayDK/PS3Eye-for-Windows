@@ -7,6 +7,7 @@
 #include <math.h>
 #include <string.h>
 #include <algorithm>
+#include <array>
 #pragma comment(lib, "synchronization.lib")  // WaitOnAddress
 #pragma comment(lib, "avrt.lib")
 
@@ -69,6 +70,7 @@ static inline __m128i load8(const void *p) { return _mm_loadu_si128((const __m12
 void Processor::configure(int w, int h) {
     assert(w % 64 == 0 && w <= 640 && h >= 8);  // rows.inl reads and writes that many at a time
     w_ = w, h_ = h, cut_ = side_ = 0;
+    dimFrames_ = 0, std::fill(blackOff_, blackOff_ + 3, 0.0f);
     if (!lift_) setLift(1);
     state_.clear(), state_.shrink_to_fit(), age_.clear(), age_.shrink_to_fit(), drift_.clear(), drift_.shrink_to_fit();  // the noise filter's and shading's memory comes when switched on
     filtered_.clear(), filtered_.shrink_to_fit(), planes_.clear(), planes_.shrink_to_fit(), near_.clear(), near_.shrink_to_fit();
@@ -270,7 +272,7 @@ void Processor::setLift(double lift) {
         steep_[v] = (std::min)((std::max)(steep_[v], -32768), 32767);
     }
     for (int i = 0; i < kFineN; i++) liftLut_[i] = (uint16_t)lround(liftedCode(lift, i / 16.0) * 256);
-    liftLut_[kFineN] = liftLut_[kFineN - 1];
+    liftLut_[kFineN] = liftLut_[kFineN - 1], relift_ = true;
     for (int i = 0, k = 0; i < 256; i++) {
         while (k < kFineN - 1 && liftLut_[k] < i * 256 - 128) k++;
         const int a = (std::max)(k - 64, 0), b = (std::min)(k + 64, kFineN - 1);
@@ -278,12 +280,13 @@ void Processor::setLift(double lift) {
     }
 }
 
-void Processor::liftRow(const uint16_t *in, uint16_t *out, int w) const {
+void Processor::liftRow(const uint16_t *in, uint16_t *out, int w, int y) const {
+    const uint16_t *const even = lifted_[y & 1][0], *const odd = lifted_[y & 1][1];
     for (int x = 0; x < w; x += 8) {
         const __m128i v = load8(in + x), f = _mm_and_si128(v, _mm_set1_epi16(15)), g = _mm_sub_epi16(_mm_set1_epi16(16), f);
         alignas(16) uint16_t i[8];
         _mm_store_si128((__m128i *)i, _mm_srli_epi16(v, 4));
-        auto two = [&](int k) { int p; memcpy(&p, liftLut_ + i[k], 4); return _mm_cvtsi32_si128(p); };  // this step and the next
+        auto two = [&](int k) { int p; memcpy(&p, (k & 1 ? odd : even) + i[k], 4); return _mm_cvtsi32_si128(p); };  // this step and the next
         auto four = [&](int k) { return _mm_xor_si128(_mm_unpacklo_epi64(_mm_unpacklo_epi32(two(k), two(k + 1)), _mm_unpacklo_epi32(two(k + 2), two(k + 3))), kFlip); };
         const __m128i a = _mm_srai_epi32(_mm_madd_epi16(four(0), _mm_unpacklo_epi16(g, f)), 4), b = _mm_srai_epi32(_mm_madd_epi16(four(4), _mm_unpackhi_epi16(g, f)), 4);
         _mm_storeu_si128((__m128i *)(out + x), _mm_xor_si128(_mm_packs_epi32(a, b), kFlip));
@@ -426,6 +429,77 @@ static inline __m128i mul32(__m128i a, __m128i b) {  // low 32 bits, any sign
 }
 
 static const struct Fine { uint16_t of[16385]; Fine() { for (int i = 0; i <= 16384; i++) of[i] = (uint16_t)lround(Camera::encodedAt(i / 64.0) * 256); } } fine;  // Camera::encoded in 1/256 codes
+
+// The noise filter averages codes, and the sensor's curve is bent: the mean of noisy codes is darker than the code of the mean light, by up to
+// 2 linear codes, and most in the colour with the most noise. In dim light that is lifted eightfold: blue was 9 codes short, so greys
+// came out yellow-green (1 January 2027). How much follows from the noise and the curve.
+void Processor::findLifted(bool averaged) {
+    static const auto weight = [] { std::array<double, 13> w; double all = 0; for (int i = 0; i < 13; i++) all += w[i] = exp(-(i - 6) * (i - 6) / 8.0); for (double &x : w) x /= all; return w; }();
+    for (int c = 0; c < 4; c++) {
+        float want[9] = {}, *had = liftedFor_[c >> 1][c & 1];
+        if (averaged) std::copy(noise_[c >> 1][c & 1], noise_[c >> 1][c & 1] + 8, want);
+        want[8] = turn_ ? 0 : blackOff_[c == 1 ? 0 : c == 2 ? 2 : 1];
+        if (!relift_ && fabsf(want[8] - had[8]) < 0.02f && std::equal(want, want + 8, had, [](float a, float b) { return fabsf(a - b) <= 0.05f * b; })) continue;
+        std::copy(want, want + 9, had);
+        double node[65];  // what to add, every 4 codes
+        for (int i = 0; i <= 64; i++) {
+            const int code = (std::min)(i * 4, 254);
+            const double at = (std::min)((std::max)((code - 16) / 32.0, 0.0), 7.0), light = Camera::linear((uint8_t)code) / 64.0;
+            const int b = (std::min)((int)at, 6), lo = (std::max)(code - 3, 0), hi = (std::min)(code + 3, 254);
+            const double wide = kSigma * (want[b] + (want[b + 1] - want[b]) * (at - b)) * (Camera::linear((uint8_t)hi) - Camera::linear((uint8_t)lo)) / 64.0 / (hi - lo);
+            auto of = [](double l) { return fine.of[(int)lround((std::min)((std::max)(l, 0.0), 256.0) * 64)]; };
+            double mean = 0;
+            for (int k = 0; k < 13; k++) mean += weight[k] * of(light + (k - 6) * 0.5 * wide);
+            node[i] = i > 62 ? 0 : (std::max)(of(light) - mean, 0.0) + of(light - want[8]) - of(light);  // white stays it
+        }
+        uint16_t *to = lifted_[c >> 1][c & 1];
+        for (int i = 0; i < kFineN; i++) {
+            const int k = i >> 6, f = i & 63, v = (std::min)((std::max)(i * 16 + (int)(node[k] + (node[k + 1] - node[k]) * f / 64), 0), 255 * 256);
+            to[i] = (uint16_t)((liftLut_[v >> 4] * (16 - (v & 15)) + liftLut_[(v >> 4) + 1] * (v & 15)) >> 4);
+        }
+        to[kFineN] = to[kFineN - 1];
+    }
+    relift_ = false;
+}
+
+// Black is right to some 0.3 codes only, more with more gain: the sensor holds it in steps of half a code with a part of its own that can't be read, and each
+// colour's is another one. In dim light that is lifted up to eightfold, and dark parts came out magenta at one rate and green at the next (1 January
+// 2027). There is no light below black, and the darkest parts of a picture have next to none: where they are about as near to it as it is unsure, that is
+// black. Blue has the most gain and is the least sure: 2 codes at 8x. Of it, only what it has more than red and green counts, as light there is grey.
+void Processor::addDims(const uint8_t *bayer, int from, int to) {
+    const int size = w_ / 20;  // a cell: 32 x 32 pixels, 16 x 16 at 320 x 240
+    for (int y = from; y < to; y++) {
+        if (y & 2) continue;  // half the rows will do
+        const uint8_t *in = bayer + (size_t)y * w_;
+        Dim *d = &dims20_[y / size * 20];
+        const int even = y & 1 ? 2 : 1, odd = y & 1 ? 1 : 0;
+        for (int i = 0; i < 20; i++) {
+            uint32_t a = 0, b = 0;
+            for (int x = 0; x < size; x += 2) a += Camera::linear(*in++), b += Camera::linear(*in++);
+            d[i].sum[even] += a, d[i].sum[odd] += b;
+        }
+    }
+}
+
+void Processor::findBlack() {
+    const int size = w_ / 20, cells = h_ / size * 20;
+    dimFrames_ = (std::min)(dimFrames_ + 1, (std::min)((std::max)(wantFps_, 8), 150));
+    float light = 0;
+    for (int c = 0; c < 3; c++) {
+        float all[300];
+        const float one = 1.0f / (size * size * (c == 1 ? 4 : 2) / 16 * 64);  // red and blue have a quarter of the pixels, half of them looked at
+        for (int i = 0; i < cells; i++) {
+            Dim &d = dims20_[i];
+            all[i] = d.mean[c] += (d.sum[c] * one - d.mean[c]) / dimFrames_, d.sum[c] = 0;
+        }
+        std::nth_element(all, all + cells / 50, all + cells);
+        float off = all[cells / 50] - blackIn / 64.0f;
+        const float sure = blackUnsure[c];
+        if (c == 2 && off > 0) off = (std::max)(off - (std::max)(light, 0.0f), 0.0f);  // less blue than the others is a warm light, not black
+        blackOff_[c] = off < sure ? (std::max)(off, -4 * sure) : off * (std::max)((2.7f * sure - off) / (1.7f * sure), 0.0f);  // more than that is light
+        if (c < 2) light += (off - blackOff_[c]) / 2;
+    }
+}
 
 // lut: what the whole row gets, in 1/256 codes; part: what each area differs from that.
 void Processor::evenRow(const uint8_t *in, const uint16_t *lut, uint8_t *out, int y, const double *part) {
@@ -702,7 +776,7 @@ void Processor::widen(const uint8_t *bayer, int from, int to) {
             const __m128i o = _mm_subs_epu16(_mm_add_epi16(at, _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(d + ((x + turn) & 63))), zero)), _mm_set1_epi16(128));
             _mm_storeu_si128((__m128i *)(out + x), _mm_or_si128(_mm_and_si128(full, at), _mm_andnot_si128(full, o)));
         }
-        liftRow(out, out, w_);
+        liftRow(out, out, w_, y);
     }
 }
 
@@ -985,14 +1059,14 @@ void Processor::begin(Format f, uint8_t *out, bool bottomUp, uint64_t id) {
     else level(t_.lut, t_.tone, blackAt_, whiteAt_, levelled_);
     f_ = f, out_ = out, bottomUp_ = bottomUp;
     for (Step &s : steps_) s.seen = s.done = 0;
-    calmed_ = split_ = steadied_ = denoised_ = widened_ = shaded_ = nextPair_ = coloured_ = cells_ = greened_ = padded_ = lined_ = acrossed_ = placedRows_ = 0;
+    dimRows_ = calmed_ = split_ = steadied_ = denoised_ = widened_ = shaded_ = nextPair_ = coloured_ = cells_ = greened_ = padded_ = lined_ = acrossed_ = placedRows_ = 0;
     if (t_.shading && (changed || gainStrength_ != t_.shadingStrength || gain_.size() != (size_t)w_ * h_)) buildGain();
     if (filtered_.size() != (size_t)w_ * h_ + 16) filtered_.assign((size_t)w_ * h_ + 16, 0);  // 16: rows are read in whole vectors, past the end of the last one
     if (w_ == 320) placed_.resize((size_t)w_ * h_ * 2);
     frame_++;
     grain_ = 2;
     starts_ = false;
-    if (!t_.denoise) return;
+    if (!t_.denoise) { findLifted(false); return; }
     if (state_.size() != (size_t)w_ * h_) {
         steady_.assign((size_t)w_ * h_, 0);
         state_.assign((size_t)w_ * h_, 0), age_.assign((size_t)w_ * h_, 8), drift_.assign((size_t)w_ * h_, 0), off_.assign((size_t)(w_ + 8) * 8, 0);
@@ -1032,6 +1106,7 @@ void Processor::begin(Format f, uint8_t *out, bool bottomUp, uint64_t id) {
         const float g = (noise_[0][0][b] + noise_[1][1][b]) / 2, r = noise_[0][1][b], bl = noise_[1][0][b], mix = sqrtf(0.52f * g * g + 0.24f * (r * r + bl * bl));
         for (int c = 0; c < 4; c++) pooled_[c >> 1][c & 1][b] = noise_[c >> 1][c & 1][b] / mix / 80 * 1.3f / sharedOf_[c >> 1][c & 1];  // 25 pixels have a fifth of one's noise; 1.3: tuned (eyetest ghost)
     }
+    findLifted(true);
     for (int i = 0; i <= kMostFrames * 8; i++) ageScale_[i] = sqrtf(1 / (1 + 8.0f / (std::max)(i, 8)));
     cell_.resize((size_t)80 * (w_ / 2 + 20));
     planes_.resize((size_t)(w_ / 2 + 64) * 3 * h_), near_.resize((size_t)(w_ / 2 + 64) * 4 * 25);
@@ -1089,6 +1164,10 @@ int Processor::step(int k, const uint8_t *bayer, int ready) {
             if (ready > merged_) wide ? mergeAvx2(bayer, merged_, ready) : mergeSse2(bayer, merged_, ready), merged_ = ready;
             if (merged_ == h) mergedAll();
             bayer = both_.data();
+        }
+        if (blackUnsure[1] > 0 && !turn_ && ready > dimRows_) {  // shortcut: with two exposures, whose colours may differ in gain, black stays as it is; find it in the long one if somebody sees a tint
+            addDims(bayer, dimRows_, ready), dimRows_ = ready;
+            if (ready == h) findBlack();
         }
         if (!t_.denoise) return ready;
         if (starts_) {  // first frame: the average starts here, so it passes unchanged

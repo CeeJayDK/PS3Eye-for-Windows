@@ -320,6 +320,15 @@ int wmain(int argc, wchar_t **argv) {
     now.turn = Camera::kLong, panel.live(dlg, now, 508), CHECK(!grey());
     now.turn = Camera::kNoTurn, panel.live(dlg, now, 508), CHECK(!grey());
     Sleep(1600), panel.live(dlg, now, 508), CHECK(grey() && IsWindowEnabled(two) && SendMessageW(two, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    // Compression shows on and locked where nothing else works. Neither that nor another change meanwhile is saved as the user's choice.
+    HWND less = nullptr;
+    for (HWND c : all) { wchar_t t[64]; GetWindowTextW(c, t, 64); if (!wcsncmp(t, L"Less USB data", 13)) less = c; }
+    const auto ticked = [&] { return SendMessageW(less, BM_GETCHECK, 0, 0) == BST_CHECKED; };
+    CHECK(less && !ticked() && IsWindowEnabled(less));
+    panel.live(dlg, now, 508, true), CHECK(ticked() && !IsWindowEnabled(less));
+    set(L"Warmth", 15), CHECK(ticked() && !loadSettings(kEye).compress);
+    panel.live(dlg, now, 508, false), CHECK(!ticked() && IsWindowEnabled(less));
+    set(L"Warmth", 20);
     panel.warn(Panel::kSoundTab, true);  // for the pictures
     // Levels: by hand; on automatic the sliders show what was found and are off, and by hand again they keep it.
     set(L"Black point", 30), set(L"White point", 210), s = loadSettings(kEye);

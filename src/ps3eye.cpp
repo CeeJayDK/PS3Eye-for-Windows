@@ -5,6 +5,7 @@
 #include <setupapi.h>
 #include <avrt.h>
 #include <algorithm>
+#include <array>
 #include <numeric>
 #include <emmintrin.h>
 
@@ -121,6 +122,21 @@ std::vector<int> Camera::rates(int width) {
 }
 
 static const int kMaxFrame = 640 * Camera::kWholeH;
+
+// What the camera's encoder makes of a number on average, with noise on it: it rounds towards 0 (see jpegin.h), so small ones vanish unless the noise
+// carries them over. All in its steps: the number up to 16 by sixteenths, the noise up to 4 by eighths. Beyond those nothing is lost.
+struct Squeezed {
+    float of[33][257];
+    Squeezed() {
+        for (int n = 0; n < 33; n++) for (int i = 0; i < 257; i++) {
+            const double noise = (std::max)(n / 8.0, 0.02), at = i / 16.0;
+            double sum = 0;
+            for (int k = 1; k < at + 4 * noise + 1; k++) sum += (k == 1 ? 1.47 : 1) * 0.5 * (erf((at - k) / noise * 0.70710678) + erf((at + k) / noise * 0.70710678));
+            of[n][i] = (float)sum;
+        }
+    }
+};
+static const Squeezed &squeezeTable() { static const Squeezed s; return s; }
 
 // The sensor's gamma curve is on in raw mode, at its power-up values (datasheet registers 0x7E-0x8D). Checked with the lens
 // covered: undone here, noise and pattern match the same recordings with the curve off within 1 % (gain 16 and 63).
@@ -271,7 +287,7 @@ bool Camera::start(int width, int fps) {
         }
         if (squeezed_) {
             const int quarter = w_ * h_ / 4;
-            coarse_ = settings().compress ? 2 : 1;
+            coarse_ = settings().compress ? 2 : 1, squeezeTable();  // made now, not while a frame comes
             const uint8_t bridge[][2] = {{0x88, 0x00}, {0x8d, 0x1c}, {0x8e, 0x80}, {0xc0, (uint8_t)(w_ / 16)}, {0xc1, (uint8_t)(h_ / 8)}, {0xc2, 0x0c}, {0xc3, 0x69},
                                          {0x35, 0x02}, {0xd9, 0x10}, {0x4e, coarse_}, {0x1c, 0x00}, {0x1d, 0x40}, {0x1d, SQUEEZED >> 10}, {0x1d, SQUEEZED >> 2 & 255},
                                          {0x1d, (uint8_t)(quarter >> 16)}, {0x1d, (uint8_t)(quarter >> 8)}, {0x1d, (uint8_t)quarter}, {0x1c, 0x0a}, {0x1d, 0x08}, {0x1d, 0x0e}};
@@ -286,12 +302,13 @@ bool Camera::start(int width, int fps) {
         regWrite(0xe5, r.re5);
         fps_ = r.fps;
         darkLoaded_ = loadDark(camera_, w_, fps_, dark_), darkOff_[0].key = darkOff_[1].key = ~0ull;
-        darkCodes_ = darkLoaded_ ? patternCodes(dark_) : 0;
+        hot_ = darkLoaded_ ? hotPixels(dark_) : std::vector<uint32_t>();
         flat_.w = w_, flat_.h = h_, flat_.lines = 0;
-        for (int c = 0; c < 4; c++) flat_.black[0][c] = kFlatBlack[0], flat_.black[1][c] = kFlatBlack[1];
+        for (int c = 0; c < 4; c++) flat_.black[0][c] = kFlatBlack, flat_.black[1][c] = flatBlackHigh(w_, fps_);
         if (std::vector<int8_t> map; evens && !whole && loadPixels(camera_, map)) spreadPixels(map, w_, pixelsBy_);
         else pixelsBy_.clear();
         usual_ = !darkLoaded_ && (dark_ = flat_, dark_.fps = fps_, usualRows(dark_));
+        for (DarkMaps *m : {&dark_, &flat_}) for (auto &gain : m->black) for (int16_t &black : gain) black = (int16_t)(black + blackRaise());
         sccbWrite(0x0c, sccbRead(0x0c) | 0xc0);  // COM3 mirror+flip: upright as the PS3 Eye is mounted
         Settings s = settings();
         turnsOn_ = false, colours_ = fps_ <= kGainTurns;
@@ -632,7 +649,7 @@ void Camera::add(int type, const uint8_t *data, int len, int64_t qpc) {
         frameCv_.notify_all();
     }
     if (type == FIRST) {
-        len_ = followed_ = 0;
+        len_ = followed_ = 0, hotAt_ = 0;
         darkUse_ = !darkCapture;
         mostRed_ = mostBlue_ = 256;
         if (darkUse_) {
@@ -641,11 +658,13 @@ void Camera::add(int type, const uint8_t *data, int len, int64_t qpc) {
             auto most = [](int reg) { return reg > 0 && reg < 64 ? (int)encodedAt(reg * 4 * 0.95) : 256; };
             mostRed_ = most(key >> 8 & 255), mostBlue_ = most(key >> 24 & 255);
             const bool maps = darkOn_ && (darkLoaded_ || usual_);
-            auto fits = [&](const DarkOff &d) { return d.key == key && d.maps == maps; };
+            float steps[2][64], squeeze = 0;  // the encoder's, known after the first picture
+            if (squeezed_ && maps && jpeg_.steps(steps)) for (auto &table : steps) for (float s : table) squeeze += s;
+            auto fits = [&](const DarkOff &d) { return d.key == key && d.maps == maps && d.squeeze == squeeze; };
             if (!fits(darkOff_[darkNow_])) {
                 darkNow_ ^= 1;
                 DarkOff &d = darkOff_[darkNow_];
-                if (!fits(d)) d.key = key, d.maps = maps, darkOffsetsFor(maps ? dark_ : flat_, key, d.off.data(), squeezed_ && maps && darkLoaded_ ? patternLeft(darkCodes_ * darkShareOf(key & 127, false), w_) : 1), evenPixelsFor(key, d.even);
+                if (!fits(d)) d.key = key, d.maps = maps, d.squeeze = squeeze, darkOffsetsFor(maps ? dark_ : flat_, key, d.off.data(), squeeze ? steps : nullptr), evenPixelsFor(key, d.even);
             }
             evenUse_ = darkOn_ && !pixelsBy_.empty();
         }
@@ -678,6 +697,7 @@ void Camera::add(int type, const uint8_t *data, int len, int64_t qpc) {
             len_ += len;
             const uint32_t to = len_ % w_ ? len_ - 1 : len_;  // the last pixel's right neighbour isn't there yet
             if (darkUse_ && (mostRed_ < 256 || mostBlue_ < 256) && to > followed_) followGreen(buf_[building_].data(), w_, followed_, to, mostRed_, mostBlue_), followed_ = to;
+            if (darkUse_ && darkOn_) fillHot(buf_[building_].data(), w_, hot_, hotAt_, len_);
         }
     }
     lastType_ = type;
@@ -1066,7 +1086,7 @@ void Camera::apply(const Settings &s, const Settings *old) {
     auto changed = [&](auto Settings::*f) { return !old || s.*f != old->*f; };
     darkOn_ = s.darkFrame != 0;
     if (changed(&Settings::darkFrame)) {
-        const uint8_t t = (uint8_t)(darkCapture ? darkCapture : kBlackTarget);
+        const uint8_t t = (uint8_t)(darkCapture && darkCapture != kBlackTarget ? darkCapture : wide_ ? kFastBlackTarget : kBlackTarget);
         for (uint8_t r = 0x42; r <= 0x45; r++) sccbWrite(r, t);
         freeBlack();
     }
@@ -1193,29 +1213,81 @@ static double wbScale(int x) { return x <= 0 ? 1 : x / 128.0; }
 // same day: 1.75).
 double darkShareOf(int step, bool boost) { return gainOf(step) * (boost ? Camera::kBlueBoost : 1) / gainOf(79); }
 
-// How strong the pattern is at the highest gain: its root mean square in codes of the picture as it arrives, in dim light.
-double patternCodes(const DarkMaps &m) {
-    double sum = 0;
-    for (int16_t v : m.fixed) sum += (double)v * v / m.fixed.size();
-    for (int16_t v : m.sliding) sum += (double)v * v / m.sliding.size();
-    return sqrt(sum) / 64 * 2.7;  // the gamma curve's slope there
+// At the highest gain, where dark frames are taken, these are full or close to it, so how hot they are isn't known: at 4x they stayed up to 40 codes too
+// bright (1 January 2027; some 300 at 2 fps, a handful from 10 fps up).
+std::vector<uint32_t> hotPixels(const DarkMaps &m) {
+    std::vector<uint32_t> hot;
+    for (size_t i = 0; i < m.fixed.size(); i++) if (m.fixed[i] > 150 * 64) hot.push_back((uint32_t)i);
+    return hot;
 }
 
-// The share of it that compressed pictures still have: the camera's encoder drops what is weaker than its steps. The dark frames are
-// uncompressed, and with this they fit both. Measured 1 January 2027: two cameras, four modes, six gains, a dark and a lit room.
-// shortcut: for the encoder's usual steps (coarse_ 4); a weak USB port gets coarser ones, measure those if somebody has one.
-double patternLeft(double codes, int w) { return codes / (codes + (w == 640 ? 0.85 : 0.45)); }
+void fillHot(uint8_t *p, int w, const std::vector<uint32_t> &hot, size_t &at, uint32_t ready) {
+    for (; at < hot.size(); at++) {
+        const uint32_t i = hot[at], x = i % w;
+        const bool left = x > 1, right = x + 2 < (uint32_t)w;
+        if ((right ? i + 2 : i) >= ready) return;
+        p[i] = !left ? p[i + 2] : !right ? p[i - 2] : (uint8_t)((p[i - 2] + p[i + 2] + 1) / 2);
+    }
+}
+
+// Compressed pictures have only a part of the pattern that is in the dark frames, and another part at each frequency: of the fine ones next to nothing.
+// What was taken away too much was seen as the pattern the other way round. So the dark frame goes through the same steps. Covered lens, 1 January 2027,
+// gain steps 16, 32 and 40 at 135 fps: off by 0.27, 0.51 and 0.71 codes; with all of it taken away by 1.21, 1.40 and 1.32, and with one share for all
+// by 1.02, 1.20 and 1.14.
+// shortcut: as in the dark; what is bright there has more noise and keeps more of the pattern, which nobody sees in it.
+void squeezeDark(int16_t *off, int w, int h, const int black[4], const float steps[2][64], const double noise[2]) {
+    static const auto cosines = [] { std::array<std::array<float, 8>, 8> c; for (int i = 0; i < 8; i++) for (int k = 0; k < 8; k++) c[i][k] = (float)(cos(3.14159265358979 * i * (2 * k + 1) / 16) * (i ? 0.5 : 0.35355339)); return c; }();
+    auto turn = [](const float in[64], float out[64], bool back) {  // one direction, and the block lies on its side afterwards
+        float half[8][8], sum[8][8];  // the first and the last of eight are alike or opposite, so half the work is enough
+        for (int k = 0; k < 4; k++) for (int j = 0; j < 8; j++) {
+            const float first = in[(back ? 2 * k : k) * 8 + j], last = in[(back ? 2 * k + 1 : 7 - k) * 8 + j];
+            half[k][j] = back ? first : first + last, half[k + 4][j] = back ? last : first - last;
+        }
+        for (int i = 0; i < 8; i++) {
+            const float (*h)[8] = back ? half + i / 4 * 4 : half + i % 2 * 4;  // back: the even ones' sums, then the odd ones'
+            float c[4];
+            for (int k = 0; k < 4; k++) c[k] = back ? cosines[2 * k + i / 4][i % 4] : cosines[i][k];
+            for (int j = 0; j < 8; j++) sum[i][j] = c[0] * h[0][j] + c[1] * h[1][j] + c[2] * h[2][j] + c[3] * h[3][j];
+        }
+        if (back) for (int i = 0; i < 4; i++) for (int j = 0; j < 8; j++) { const float e = sum[i][j], o = sum[i + 4][j]; half[i][j] = e + o, half[7 - i][j] = e - o; }
+        const float (*from)[8] = back ? half : sum;
+        for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) out[j * 8 + i] = from[i][j];
+    };
+    const Squeezed &what = squeezeTable();
+    for (int part = 0; part < 2; part++) {  // brightness: every second pixel; the colours share those between
+        const float curve = (part ? 2.0f : 1.5f) / 64;  // from Q6 to the picture as it arrives: what fitted best. The curve's slope there is 2.7, but jpegin.h smooths a little
+        const int apart = part ? 4 : 2, across = w / (8 * apart) * (part ? 2 : 1);
+        float a[64], b[64], times[64], back[64];
+        const float *to[64];
+        auto load = [&](int by, int i) {
+            const int16_t *p = off + (size_t)by * 8 * w + (part ? (i >> 1) * 32 + 1 + (i & 1) * 2 : i * 16);
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) a[y * 8 + x] = (float)(p[y * w + x * apart] - black[(y & 1) * 2 + part]);
+            turn(a, b, false), turn(b, a, false);
+        };
+        for (int k = 0; k < 64; k++) times[k] = 16 * curve / steps[part][k], back[k] = steps[part][k] / curve, to[k] = what.of[(std::min)((int)lround(noise[part] * 64 * curve / steps[part][k] * 8), 32)];
+        for (int by = 0; by < h / 8; by++) for (int i = 0; i < across; i++) {
+            load(by, i);
+            for (int k = 1; k < 64; k++) {  // not the block's mean: black isn't near that one's 0
+                const float at = fabsf(a[k]) * times[k];
+                if (at < 256) { const int i = (int)at; a[k] = copysignf((to[k][i] + (to[k][i + 1] - to[k][i]) * (at - i)) * back[k], a[k]); }
+            }
+            turn(a, b, true), turn(b, a, true);
+            int16_t *p = off + (size_t)by * 8 * w + (part ? (i >> 1) * 32 + 1 + (i & 1) * 2 : i * 16);
+            for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) p[y * w + x * apart] = (int16_t)(lrintf(a[y * 8 + x]) + black[(y & 1) * 2 + part]);
+        }
+    }
+}
 
 // Integer arithmetic: it runs on the reader thread at a frame start whenever gain, white balance or exposure changed
 // (doubles over 307,200 pixels cost about 2 % of a core at 75 fps with auto exposure moving the gain).
-void darkOffsetsFor(const DarkMaps &m, uint64_t key, int16_t *off, double left) {
+void darkOffsetsFor(const DarkMaps &m, uint64_t key, int16_t *off, const float (*steps)[64]) {
     const int g = key & 127, w = m.w, h = m.h, lines = (int)(key >> 32 & 0xFFFF);
     const double sc[4] = {wbScale(key >> 16 & 255), wbScale(key >> 8 & 255), wbScale(key >> 24 & 255), wbScale(key >> 16 & 255)};  // G R / B G
     const double up = (gainOf(g) - 1) / (gainOf(79) - 1);  // the black level, between the lowest and the highest gain
     int A[4], B[4];
     for (int c = 0; c < 4; c++) {
         A[c] = (int)lround((m.black[0][c] + (m.black[1][c] - m.black[0][c]) * up) * sc[c]) - kBlackIn;
-        B[c] = (int)lround(sc[c] * darkShareOf(g, c == 2 && (key >> 7 & 1)) * left * 1024);
+        B[c] = (int)lround(sc[c] * darkShareOf(g, c == 2 && (key >> 7 & 1)) * 1024);
     }
     static const int16_t none[640] = {};
     for (int y = 0; y < h; y++) {
@@ -1227,6 +1299,11 @@ void darkOffsetsFor(const DarkMaps &m, uint64_t key, int16_t *off, double left) 
             o[x] = (int16_t)(o0 > 16384 ? 16384 : o0 < -16384 ? -16384 : o0);  // a full white pixel stays above the range
             o[x + 1] = (int16_t)(o1 > 16384 ? 16384 : o1 < -16384 ? -16384 : o1);
         }
+    }
+    if (steps) {
+        double noise[2];
+        for (int t = 0; t < 2; t++) noise[t] = kDarkNoise * gainOf(g) * sqrt((sc[t] * sc[t] + sc[t + 2] * sc[t + 2]) / 2);
+        squeezeDark(off, w, h, A, steps, noise);
     }
 }
 

@@ -438,7 +438,7 @@ void Panel::show(HWND dlg) {  // settings -> controls
     for (int i = 0; i < kNumRows; i++) {
         const Row &r = kRows[i];
         HWND c = GetDlgItem(dlg, ID_CTRL + i);
-        if (r.kind == kCheck) SendMessageW(c, BM_SETCHECK, s_.*r.p ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (r.kind == kCheck) SendMessageW(c, BM_SETCHECK, s_.*r.p || (r.p == &Settings::compress && squeezedOnly_) ? BST_CHECKED : BST_UNCHECKED, 0);
         else if (r.kind == kCombo) SendMessageW(c, CB_SETCURSEL, s_.*r.p - fieldOf(r.p).min, 0);
         else SendMessageW(c, TBM_SETPOS, TRUE, (s_.*r.p + unit(r.p) / 2) / unit(r.p));
     }
@@ -450,6 +450,7 @@ bool Panel::changed(HWND dlg) {  // controls -> settings, saved
     for (int i = 0; i < kNumRows; i++) {
         const Row &r = kRows[i];
         HWND c = GetDlgItem(dlg, ID_CTRL + i);
+        if (r.p == &Settings::compress && squeezedOnly_) continue;
         if (r.kind == kCheck) s_.*r.p = SendMessageW(c, BM_GETCHECK, 0, 0) == BST_CHECKED;
         else if (r.kind == kCombo) s_.*r.p = fieldOf(r.p).min + (int)SendMessageW(c, CB_GETCURSEL, 0, 0);
         // A slider that automatic mode controls shows the live value: kept while automatic, taken over when switched off.
@@ -466,7 +467,7 @@ void Panel::update(HWND dlg) {  // value labels and which controls apply
     for (int id : {ID_DEFAULTS, ID_CALIBRATE, ID_RESET}) EnableWindow(GetDlgItem(dlg, id), !locked_);
     for (int i = 0; i < kNumRows; i++) {
         const Row &r = kRows[i];
-        const BOOL on = enabled(s_, r.p) && (!locked_ || r.tab == kTabSound);
+        const BOOL on = enabled(s_, r.p) && (!locked_ || r.tab == kTabSound) && !(r.p == &Settings::compress && squeezedOnly_);
         if (r.p == &Settings::hdr) theme::idle(GetDlgItem(dlg, ID_CTRL + i), idle_);
         EnableWindow(GetDlgItem(dlg, ID_CTRL + i), on);
         if (r.kind != kSlider) continue;
@@ -589,7 +590,12 @@ void Panel::levels(HWND dlg, int black, int white) {
     if (s_.autoLevels) update(dlg);
 }
 
-void Panel::live(HWND dlg, const Camera::Live &l, int mostLines) {
+void Panel::live(HWND dlg, const Camera::Live &l, int mostLines, bool squeezedOnly) {
+    if (squeezedOnly != squeezedOnly_) {
+        squeezedOnly_ = squeezedOnly;
+        for (int i = 0; i < kNumRows; i++) if (kRows[i].p == &Settings::compress) SetDlgItemTextW(dlg, ID_CTRL + i, squeezedOnly ? L"Less USB data: always on at this frame rate" : kRows[i].label);
+        show(dlg);
+    }
     const ULONGLONG now = GetTickCount64();
     if (!haveLive_ || l.turn != Camera::kNoTurn || mostLines != mostLines_) turned_ = now;
     const bool idle = s_.hdr && now - turned_ > 1500;

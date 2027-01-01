@@ -258,7 +258,7 @@ void Processor::ROWS(denoise)(const uint8_t *bayer, int first, int to) {
             const float r = abs(pl[x - 2] + pl[x - 1] + pl[x] + pl[x + 1] + pl[x + 2]) * ageScale_[age[x]] * pooled_[y & 1][c][b] * sharedOf_[y & 1][c] / noise[c][b];
             sharing_[y & 1][c][(std::min)((int)(r * 32), 255)]++;
         }
-        liftRow(st, out, w);
+        liftRow(st, out, w, y);
     }
     done();
 }
@@ -368,7 +368,7 @@ void Processor::ROWS(patches)(const uint8_t *bayer, int ready) {
                 storeWoven(mean[0] + 2 * x, out[0], out[1]), storeWoven(mean[1] + 2 * x, out[2], out[3]);
             }
             for (int r = 0; r < 2; r++) {
-                liftRow(mean[r] + 2 * x0, shown + 2 * x0, 2 * (x1 - x0));
+                liftRow(mean[r] + 2 * x0, shown + 2 * x0, 2 * (x1 - x0), r);
                 uint16_t *f = filtered_.data() + (size_t)(2 * k + r) * w;
                 const uint16_t *g = age + (size_t)r * w;
                 for (int x = 2 * x0; x < 2 * x1; x += L) {

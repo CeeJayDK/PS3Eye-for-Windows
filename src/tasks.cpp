@@ -391,7 +391,7 @@ int captureDark(Camera &cam, const DarkModes &modes, const std::function<bool(co
             if (!cam.start(pl.w, pl.fps)) { result = kDarkFailed; break; }
             DarkMaps m;
             m.camera = cam.camera(), m.w = cam.width(), m.h = cam.height(), m.fps = cam.fps(), m.bias = true;
-            for (int k = 0; k < 2; k++) std::fill_n(m.black[k], 4, Camera::kFlatBlack[k]);
+            std::fill_n(m.black[0], 4, Camera::kFlatBlack), std::fill_n(m.black[1], 4, Camera::flatBlackHigh(m.w, m.fps));
             std::vector<float> part[3];
             for (int k = 0; k < 3 && average(63, pl.exposures[k / 2], k < 2 ? pl.frames / 2 : pl.frames / 4); k++) part[k] = mean;
             if (result != kDarkDone) break;
@@ -410,11 +410,12 @@ int captureDark(Camera &cam, const DarkModes &modes, const std::function<bool(co
         const int np = m.w * m.h;
         for (int k = 0; k < 2 && result == kDarkDone; k++) {
             if (!average(k ? 63 : 0, pl.exposures[0], kLevel)) break;
+            for (double &b : black) b -= cam.blackRaise();
             const double over = k ? (gainOf(Camera::kMostStep) - 1) / (gainOf(cam.mostStep()) - 1) : 1;
             for (int c = 0; c < 4; c++) m.black[k][c] = (int16_t)lround(k ? m.black[0][c] + (black[c] - m.black[0][c]) * over : black[c]);
             if (k == 0) {  // with the lens covered, gain 0 is about 18 everywhere, and no hot pixels show
                 int bright = 0;
-                for (float v : mean) bright += v > 25 * 64;
+                for (float v : mean) bright += v > 25 * 64 + cam.blackRaise();
                 if (bright > np / 100) result = kDarkTooBright;
                 else if (!std::all_of(m.black[0], m.black[0] + 4, darkFits)) result = kDarkFailed;
             }

@@ -16,6 +16,8 @@ namespace ps3eye {
 // Tells the picture code how the frame that comes next was taken. Every program that makes pictures calls it before begin().
 inline void follow(Processor &p, const Camera::Live &now) {
     p.setLift(now.total()), p.setSqueezed(now.squeezed);
+    const int white[3] = {now.red, now.green, now.blue};
+    for (int c = 0; c < 3; c++) p.blackUnsure[c] = (float)(0.4 + 0.15 * gainOf(now.gain) * white[c] / 128);  // measured 1 January 2027 at 1x to 8x
     p.setExposure(now.lines, now.turn, now.light, now.own, now.redTimes, now.blueTimes, now.asked());
 }
 

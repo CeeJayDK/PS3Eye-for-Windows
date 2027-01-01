@@ -139,7 +139,59 @@ static void whoTest() {
         DarkModes q = {{320, 100}, {320, 75}, {320, 60}};
         darkOrder(m.camera, q, {320, 60}); CHECK((q == DarkModes{{320, 60}, {320, 75}, {320, 100}}));  // what is lacking first, and of that the mode in use
         darkOrder(m.camera, q, {320, 100}); CHECK(q.back() == DarkMode(320, 100));
-        CHECK(fabs(patternLeft(1.3, 640) - 0.6) < 0.01 && patternLeft(8, 640) > 0.9 && patternLeft(0, 320) == 0);
+        for (const int kind : {0, 1, 2, 3}) {  // black that is off by a part of a code is found in a picture with dark parts, and light isn't taken for it. 2: blue, with much gain; 3: warm light
+            const bool dark = !kind;
+            const double off[3] = {0.4, -0.1, kind == 2 ? 2 : kind == 3 ? -2 : 0.6}, find[3] = {dark ? 0.4 : 0, dark ? -0.1 : 0, kind == 2 ? 2.15 : kind == 3 ? 0 : dark ? 0.6 : 0.45};
+            Processor p;
+            Settings s;
+            s.hdr = 0, s.denoise = 0;
+            p.configure(320, 240), p.set(s), p.setLift(6), std::fill(p.blackUnsure, p.blackUnsure + 3, 0.75f);
+            if (kind == 2) p.blackUnsure[2] = 2.3f;
+            std::vector<uint8_t> f(320 * 240), out(320 * 240 * 3);
+            uint32_t rnd = 5;
+            for (int n = 0; n < 40; n++) {
+                for (int y = 0; y < 240; y++) for (int x = 0; x < 320; x++) {
+                    double noise = 0;
+                    for (int k = 0; k < 4; k++) rnd = rnd * 1664525 + 1013904223, noise += (rnd >> 16) / 65536.0 - 0.5;
+                    const int c = (y & 1) * 2 + (x & 1), of = c == 1 ? 0 : c == 2 ? 2 : 1;
+                    f[y * 320 + x] = Camera::encoded((int)lround((Processor::blackIn / 64.0 + (x / 40 == 3 && dark ? 0 : 4 + x / 40) + off[of] + 2 * noise) * 64));
+                }
+                p.process(f.data(), Format::RGB24, out.data(), false);
+            }
+            const auto &got = p.blackOff();
+            printf("black of a %s picture off by %.2f %.2f %.2f: found %.2f %.2f %.2f\n", dark ? "dark" : "bright", off[0], off[1], off[2], got[0], got[1], got[2]);
+            for (int c = 0; c < 3; c++) CHECK(fabs(got[c] - find[c]) < 0.35 - 0.2 * dark);
+        }
+        {   // hot pixels take the mean of their colour's neighbours, at the edges the one there is, and only once that has arrived
+            DarkMaps hotOnes;
+            hotOnes.fixed.assign(64 * 8, 0), hotOnes.fixed[64] = hotOnes.fixed[64 + 20] = hotOnes.fixed[127] = 200 * 64, hotOnes.fixed[64 + 30] = 100 * 64;
+            const auto hot = hotPixels(hotOnes);
+            std::vector<uint8_t> row(64 * 8, 50);
+            row[64] = row[64 + 20] = row[64 + 30] = row[127] = 255, row[64 + 18] = 40, row[64 + 22] = 61;
+            size_t at = 0;
+            fillHot(row.data(), 64, hot, at, 64 + 22);
+            CHECK(hot.size() == 3 && at == 1 && row[64] == 50 && row[64 + 20] == 255);
+            fillHot(row.data(), 64, hot, at, 128);
+            CHECK(at == 3 && row[64 + 20] == 51 && row[127] == 50 && row[64 + 30] == 255);
+        }
+        {   // the pattern as the camera's encoder leaves it: none of a fine weak one, all of a strong one and of what a whole block has, and the black is kept
+            const int black[4] = {100, -200, 300, 50};
+            const double quiet[2] = {0.1, 0.1};
+            float steps[2][64];
+            for (auto &table : steps) std::fill(table, table + 64, 8.0f);
+            auto through = [&](int size, bool whole) {  // what is left of it, in hundredths
+                std::vector<int16_t> o(640 * 480);
+                auto sign = [&](int x, int y) { return whole ? (x / 32 + y / 8) % 2 * 2 - 1 : (x / 4) % 2 * 2 - 1; };
+                for (int y = 0; y < 480; y++) for (int x = 0; x < 640; x++) o[y * 640 + x] = (int16_t)(black[(y & 1) * 2 + (x & 1)] + size * sign(x, y));
+                squeezeDark(o.data(), 640, 480, black, steps, quiet);
+                double sum = 0;
+                for (int y = 0; y < 480; y++) for (int x = 0; x < 640; x++) sum += (o[y * 640 + x] - black[(y & 1) * 2 + (x & 1)]) * sign(x, y) / (double)size;
+                return (int)lround(sum / (6.4 * 480));
+            };
+            const int weak = through(16, false), strong = through(3000, false), even = through(16, true);
+            printf("dark frames in compressed pictures: %d %% of a weak pattern, %d %% of a strong one, %d %% of the blocks' own\n", weak, strong, even);
+            CHECK(weak < 10 && strong > 95 && even > 95);
+        }
         printf("dark frames: at most %d/64 of a code off when saved, %d bytes instead of %d\n", off, less, big);
         CHECK(off <= 8 && less < big / 2);
     }
@@ -2099,8 +2151,8 @@ static void selfTest2() {
                 for (uint8_t v : o) hash = (hash ^ v) * 16777619u;
             }
         }
-        if (hash != 0x108F3C05) printf("noise filter output %08X\n", hash);
-        CHECK(hash == 0x108F3C05);
+        if (hash != 0xAB50B9E9) printf("noise filter output %08X\n", hash);
+        CHECK(hash == 0xAB50B9E9);
         ps3eye::Processor::wide = can;
         }
     }
