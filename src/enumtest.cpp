@@ -22,7 +22,7 @@ int main() {
             VARIANT id;
             VariantInit(&id);
             const bool ours = SUCCEEDED(bag->Read(L"CLSID", &id, nullptr)) && id.vt == VT_BSTR &&
-                              (!_wcsicmp(id.bstrVal, L"{6E2A4C61-7F3B-4E0B-9B52-3D0C2E5A9E01}") || !_wcsicmp(id.bstrVal, L"{6E2A4C65-7F3B-4E0B-9B52-3D0C2E5A9E01}"));
+                              !_wcsnicmp(id.bstrVal, L"{6E2A4C", 7) && !_wcsicmp(id.bstrVal + 9, L"-7F3B-4E0B-9B52-3D0C2E5A9E01}");
             VariantClear(&id);
             bag->Release();
             printf("%ls\n", name.bstrVal);

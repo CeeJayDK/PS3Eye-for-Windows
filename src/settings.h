@@ -28,7 +28,9 @@ struct Settings {
     int flickerTube = 1;       // with that, above 50 fps: the once-a-mains-cycle part of tube light too, area by area (TubeLight)
     int keepBright = 0;        // bright parts keep detail up to twice as far (Camera::reserveOf), for a little less contrast there
     int hdr = 0;               // two exposures in turn, put together (Camera::plan, Processor::merge): bright parts keep detail
+    int quick = 0;             // automatic exposure shorter, with more gain, while something moves fast (Motion)
     int lowLatency = 0;        // tracking and lag measurement: automatic exposure kept under 2 ms, no anti-flicker, no noise filter
+    int compress = 0;          // the camera sends JPEG, a sixth of the data, in the dark a third (Camera::squeezed): for several cameras on one USB hub
     int whiteBalance = kWbAuto;  // WhiteBalance
     int kelvin = 5000;         // 2000-10000, with kWbKelvin
     int red = 128, green = 128, blue = 128;  // 0-255 channel gains, with kWbManual; blue to 444 (Camera::kMaxBlue)
@@ -105,9 +107,12 @@ struct DarkMaps {  // everything Q6, in Camera::linear's values
     bool bias = false;  // from bias frames: only what the electronics add (captureBias). Used until there are dark frames
 };
 bool loadDark(const std::wstring &camera, int w, int fps, DarkMaps &m);  // false: none (or damaged) for this mode
-bool saveDark(const DarkMaps &m);
+bool saveDark(const DarkMaps &m);  // in quarters of a code; dark frames replace the mode's bias frames
+void tidyDark();                   // packs what older versions saved, and deletes what no mode uses; takes a second the first time
 int darkCount(const std::wstring &camera, bool bias = false);  // modes with dark frames, or with bias frames
 bool hasDark(const std::wstring &camera, int width, int fps);     // either of them
+enum DarkState { kDarkMissing, kDarkBias, kDarkDamaged, kDarkSaved };  // kDarkBias: only bias frames
+DarkState darkState(const std::wstring &camera, int width, int fps);  // reads the files, so it knows a damaged one
 int darkRate(int width, int fps);                                 // whose dark frames a mode uses
 inline bool darkFits(int black) { return black > 16 * 64 && black < 20 * 64; }  // a black level at gain 0 (Q6)
 // What every pixel shows too much or too little in dim light: nothing without light, about half a code from a light of 5 on, and it changes
@@ -147,8 +152,13 @@ int cameraNumber(const std::wstring &camera);  // 1, 2...: kept, the lowest free
 std::wstring cameraNumbered(int number);       // whose that is, attached or not; empty: nobody's
 std::wstring givenName(const std::wstring &camera);  // the user's own name for it, or empty. See names.h
 void giveName(const std::wstring &camera, const std::wstring &name);
-// shortcut: this many cameras are in the lists of DirectShow programs; for more, add entries in names.h and CLSIDs in filter.cpp.
-constexpr int kListed = 2;
+// The list of DirectShow programs has an entry per camera, by its number. The first kAlways are always there; the settings app adds one for
+// each further camera it sees (nameEntry), so nobody has 16 in every program's list.
+// shortcut: 16; for more, add to g_Templates in filter.cpp. Media Foundation programs, the settings app and the microphones have no limit.
+constexpr int kListed = 16, kAlways = 2;
+std::wstring entryKey(int number);   // 1...kListed: its key in the list
+std::wstring entryClass(int number); // and its class: "{...}"
+bool isListed(int number);           // in this user's list
 int entryFor(const std::vector<int> &numbers, int entry);  // which of the attached cameras, by their numbers, belongs to an entry (1...); -1: none
 
 // The camera picked in the settings app (cameraOn), which it shows first again next time.
@@ -162,6 +172,11 @@ int calibration(const std::wstring &camera);
 void setCalibration(int state, const std::wstring &camera);
 
 // Signals `event` whenever the settings key changes (thread-free: RegNotifyChangeKeyValue).
+// The camera is sending video, one frame every so many samples of its microphone; 0: it stopped. For the microphone effect, which takes
+// the whine of just that away (micclean.h). In Windows' camera service it may not be kept; the effect then listens for it.
+void tellVideo(const std::wstring &camera, double period);
+double videoOf(const std::wstring &camera);
+
 class SettingsWatch {
 public:
     SettingsWatch();

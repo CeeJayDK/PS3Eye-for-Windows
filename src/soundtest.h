@@ -40,8 +40,8 @@ public:
     const wchar_t *error() const { return error_; }  // of the last recording or playback; nullptr: none
     bool recorded() const { return state() != kRecording && has_; }
 
-    // `camera`: whose settings are heard.
-    void record(const std::wstring &micId, const std::wstring &camera) { start(kRecording, micId, camera); }
+    // `camera`: whose settings are heard; `port`: where it is (cameraId), for its light.
+    void record(const std::wstring &micId, const std::wstring &camera, const std::wstring &port) { start(kRecording, micId, camera, port); }
     void finishRecording() { finish_ = true; }  // plays what has been recorded so far
     void play(const std::wstring &camera) { if (has_) start(kPlaying, L"", camera); }
     void giveRemoved(bool on) { removed_ = on; }  // play only what the noise filter takes away; at once, also while playing
@@ -60,7 +60,7 @@ private:
     template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
     static constexpr int kRate = MicClean::kRate, kFade = kRate / 50, kSkip = kRate * 3 / 10;  // kSkip: the microphone starting up
 
-    void start(State s, const std::wstring &micId, const std::wstring &camera) {
+    void start(State s, const std::wstring &micId, const std::wstring &camera, const std::wstring &port = L"") {
         stop();
         camera_ = camera;
         quit_ = finish_ = false, error_ = nullptr, left_ = kSeconds;
@@ -68,7 +68,7 @@ private:
         thread_ = std::thread([=] {
             const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             const wchar_t *e = nullptr;
-            if (s == kRecording) has_ = false, e = doRecord(micId), has_ = !e;
+            if (s == kRecording) has_ = false, e = doRecord(micId, MicLight::on(port)), has_ = !e;
             if (!e && !quit_) state_ = kPlaying, e = doPlay();
             error_ = e;
             state_ = kIdle;
@@ -76,7 +76,7 @@ private:
         });
     }
 
-    const wchar_t *doRecord(const std::wstring &id) {
+    const wchar_t *doRecord(const std::wstring &id, MicLight &red) {
         const wchar_t *const failed = L"The microphone could not be opened.";
         Ptr<IMMDeviceEnumerator> en;
         Ptr<IMMDevice> dev;
@@ -98,7 +98,8 @@ private:
         CoTaskMemFree(f);
         if (!ok) return L"The clean-up works at 16 kHz; this microphone is set to another format.";
         if (FAILED(hr) || FAILED(client->GetService(IID_PPV_ARGS(&cap))) || FAILED(client->Start())) return failed;
-        struct Light { Light() { MicLight::get().start(); } ~Light() { MicLight::get().stop(); } } light;  // raw recordings skip the effect, and so its light
+        struct Light { MicLight &l; ~Light() { l.stop(); } } light{red};
+        red.start();  // raw recordings skip the effect, and so its light
         rec_.clear();
         size_t skip = (size_t)kSkip * ch_;
         const size_t want = (size_t)(kSeconds * kRate + kFade) * ch_;
@@ -111,7 +112,7 @@ private:
             DWORD flags;
             HRESULT got;
             while ((got = cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr)) == S_OK) {
-                MicLight::get().heard();
+                red.heard();
                 const size_t n = (size_t)frames * ch_, s = n < skip ? n : skip;
                 skip -= s;
                 if (flags & AUDCLNT_BUFFERFLAGS_SILENT) rec_.insert(rec_.end(), n - s, 0.f);

@@ -13,6 +13,7 @@
 #include "image.h"
 #include "tasks.h"
 #include "names.h"
+#include <tlhelp32.h>
 #include <psapi.h>
 #include <mmsystem.h>
 #include <stdio.h>
@@ -22,8 +23,13 @@
 #include <thread>
 #include <atomic>
 #include <string>
+#include <random>
+#include <set>
 #include <vector>
 #include <algorithm>
+#include <filesystem>
+#include <wincrypt.h>
+#pragma comment(lib, "crypt32.lib")
 #pragma comment(linker, "/STACK:8388608")  // the self-test keeps many Processors in main
 #define CHECK(c) do { if (!(c)) { printf("self-test failed: %s (line %d)\n", #c, __LINE__); exit(1); } } while (0)  // also in release builds
 
@@ -43,6 +49,8 @@ static void whoTest() {
     const std::wstring key = L"Software\\PS3 Eye Camera who test " + std::to_wstring(GetCurrentProcessId());  // the 32- and 64-bit tests run side by side
     wcscat_s(dir, (L"ps3eye-who-test-" + std::to_wstring(GetCurrentProcessId())).c_str());
     GetEnvironmentVariableW(L"LOCALAPPDATA", was, MAX_PATH);
+    std::error_code gone;
+    std::filesystem::remove_all(dir, gone);  // of an earlier test that was stopped: Windows uses a process's number again
     CreateDirectoryW(dir, nullptr);
     SetEnvironmentVariableW(L"LOCALAPPDATA", dir);
     GetEnvironmentVariableW(L"ProgramData", wasAll, MAX_PATH);
@@ -85,12 +93,62 @@ static void whoTest() {
     CHECK(whoseSpecks(film(2), L"port_b") == fresh && whoseSpecks(film(0), L"port_d") == L"port_d" && whoseSpecks(film(0), L"port_a") == L"port_a");
     {   // a wrong black level at 375 fps: the one of 300 fps is used
         DarkMaps m;
-        m.camera = L"port_f", m.w = 320, m.h = 240, m.fixed.assign(320 * 240, 7);
+        m.camera = L"port_f", m.w = 320, m.h = 240, m.fixed.assign(320 * 240, 112);
         for (int fps : {300, 375}) {
             m.fps = fps, std::fill_n(m.black[0], 4, (int16_t)(fps == 300 ? 1150 : 560));
             CHECK(saveDark(m));
         }
-        CHECK(loadDark(L"port_f", 320, 375, m) && m.fps == 375 && m.black[0][3] == 1150 && m.fixed[9] == 7);
+        CHECK(loadDark(L"port_f", 320, 375, m) && m.fps == 375 && m.black[0][3] == 1150 && m.fixed[9] == 112);
+    }
+    {   // what comes back is within half a step of what was saved, hot pixels and the sliding part too; dark frames replace bias frames
+        DarkMaps m, back;
+        m.camera = L"port_h", m.w = 320, m.h = 240, m.fps = 150, m.lines = 278, std::fill_n(m.black[0], 4, (int16_t)1168), m.black[1][2] = -3;
+        for (int i = 0; i < 320 * 240; i++) m.fixed.push_back((int16_t)(i < 4 ? (i & 1 ? 16383 : -16383) : noise() * 250));
+        for (int i = 0; i < 320 * 278; i++) m.sliding.push_back((int16_t)(noise() * 60));
+        m.bias = true;
+        CHECK(saveDark(m) && loadDark(m.camera, 320, 150, back) && back.bias && darkCount(m.camera, true) == 1);
+        m.bias = false;
+        CHECK(saveDark(m) && loadDark(m.camera, 320, 150, back) && !back.bias && !darkCount(m.camera, true) && back.lines == 278 && !memcmp(back.black, m.black, sizeof m.black));
+        int off = 0;
+        for (size_t i = 0; i < m.fixed.size(); i++) off = (std::max)(off, abs(back.fixed[i] - m.fixed[i]));
+        for (size_t i = 0; i < m.sliding.size(); i++) off = (std::max)(off, abs(back.sliding[i] - m.sliding[i]));
+        // The same as older versions saved it, and in files that no mode uses any more or that are broken.
+        wchar_t base[MAX_PATH];
+        GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+        const std::wstring dir = std::wstring(base) + L"\\PS3 Eye Camera\\dark\\";
+        auto size = [&](const std::wstring &name) { WIN32_FILE_ATTRIBUTE_DATA a; return GetFileAttributesExW((dir + name).c_str(), GetFileExInfoStandard, &a) ? (int)a.nFileSizeLow : -1; };
+        auto old = [&](const std::wstring &name, uint32_t fps, size_t cut) {
+            const uint32_t hd[5] = {0x4B445350, 320, 240, fps, 278};
+            FILE *f = _wfopen((dir + name).c_str(), L"wb");
+            fwrite(hd, 4, 5, f), fwrite(m.black, 2, 8, f), fwrite(m.fixed.data(), 2, m.fixed.size(), f), fwrite(m.sliding.data(), 2, m.sliding.size() - cut, f), fclose(f);
+        };
+        const int less = size(L"dark5-port_h-320-150.bin");
+        old(L"dark5-port_h-320-150.bin", 150, 0), old(L"bias5-port_h-320-150.bin", 150, 0), old(L"bias5-port_h-320-100.bin", 100, 0), old(L"dark5-port_h-320-225.bin", 225, 0), old(L"dark5-port_h-320-60.bin", 60, 9);
+        const int big = size(L"dark5-port_h-320-150.bin");
+        CHECK(loadDark(m.camera, 320, 150, back) && back.fixed == m.fixed && back.sliding == m.sliding);
+        tidyDark();
+        CHECK(size(L"dark5-port_h-320-150.bin") == less && size(L"bias5-port_h-320-150.bin") < 0 && size(L"bias5-port_h-320-100.bin") == less && size(L"dark5-port_h-320-225.bin") < 0);
+        CHECK(!loadDark(m.camera, 320, 60, back) && loadDark(m.camera, 320, 150, back) && abs(back.fixed[500] - m.fixed[500]) <= 8);
+        if (FILE *f = _wfopen((dir + L"dark5-port_h-320-150.bin").c_str(), L"r+b")) fseek(f, less / 2, SEEK_SET), fwrite("damaged, yes", 1, 12, f), fclose(f);  // no crash; that it isn't noticed is possible
+        loadDark(m.camera, 320, 150, back);
+        if (FILE *f = _wfopen((dir + L"dark5-port_h-320-150.bin").c_str(), L"wb")) fwrite("PSDP", 1, 4, f), fclose(f);
+        CHECK(!loadDark(m.camera, 320, 150, back));
+        CHECK(darkState(m.camera, 320, 150) == kDarkDamaged && darkState(m.camera, 320, 60) == kDarkDamaged && darkState(m.camera, 320, 50) == kDarkMissing);
+        m.fps = 100; CHECK(saveDark(m)); m.fps = 75, m.bias = true; CHECK(saveDark(m));
+        CHECK(darkState(m.camera, 320, 100) == kDarkSaved && darkState(m.camera, 320, 75) == kDarkBias);
+        DarkModes q = {{320, 100}, {320, 75}, {320, 60}};
+        darkOrder(m.camera, q, {320, 60}); CHECK((q == DarkModes{{320, 60}, {320, 75}, {320, 100}}));  // what is lacking first, and of that the mode in use
+        darkOrder(m.camera, q, {320, 100}); CHECK(q.back() == DarkMode(320, 100));
+        CHECK(fabs(patternLeft(1.3, 640) - 0.6) < 0.01 && patternLeft(8, 640) > 0.9 && patternLeft(0, 320) == 0);
+        printf("dark frames: at most %d/64 of a code off when saved, %d bytes instead of %d\n", off, less, big);
+        CHECK(off <= 8 && less < big / 2);
+    }
+    for (int w : {640, 320}) for (int f : Camera::rates(w)) {  // each mode's, saved with the rate the camera says it has (93 where 90 is asked for), is found again
+        DarkMaps m;
+        m.camera = L"port_g", m.w = w, m.h = w * 3 / 4, m.fps = Camera::rateFor(w, darkRate(w, f)), m.fixed.assign(w * m.h, (int16_t)(f * 16)), std::fill_n(m.black[0], 4, (int16_t)1168);
+        const bool there = saveDark(m) && hasDark(L"port_g", w, f) && loadDark(L"port_g", w, f, m) && m.fixed[5] == f * 16;
+        if (!there) printf("dark frames of %d at %d are not found again\n", w, f);
+        CHECK(there);
     }
     // The rows that never see light: the camera's own pattern, columns that all cameras share, and noise; 24 frames of it.
     auto rows = [&](int k) {
@@ -114,7 +172,7 @@ static void whoTest() {
             for (int i = 0; i < 40; i++) failed += !saveDark(m);
             busy--;
         };
-        std::thread a(writer, (int16_t)5), b(writer, (int16_t)9);
+        std::thread a(writer, (int16_t)80), b(writer, (int16_t)144);
         DarkMaps m;
         for (int seen = 0; busy;) if (loadDark(L"port_e", 640, 60, m)) seen++, torn += std::count(m.fixed.begin(), m.fixed.end(), m.fixed[0]) != 640 * 480;
             else torn += seen > 0;
@@ -161,7 +219,35 @@ static void whoTest() {
     CHECK(programName(L"y") == L"PS3 Eye Camera 2 (CeeJay.dk)" && entryName().empty());
     CHECK(entryFor({1, 2}, 1) == 0 && entryFor({1, 2}, 2) == 1 && entryFor({2, 1}, 1) == 1);
     CHECK(entryFor({2}, 1) == -1 && entryFor({1}, 2) == -1 && entryFor({}, 1) == -1);  // the other camera never stands in
-    CHECK(entryFor({3}, 1) == 0 && entryFor({3}, 2) == -1 && entryFor({1, 3}, 2) == 1 && entryFor({5, 2, 3}, 1) == 2 && entryFor({7, 4}, 2) == 0);
+    CHECK(entryFor({1003}, 1) == 0 && entryFor({1003}, 2) == -1 && entryFor({1, 1003}, 2) == 1 && entryFor({1005, 2, 1003}, 1) == 2 && entryFor({1007, 1004}, 2) == 0);  // not in the list yet
+    CHECK(entryFor({3}, 1) == -1 && entryFor({3}, 3) == 0);
+    {  // Many cameras: each has its own number, class and entry, and is found under it whatever the order Windows names them in.
+        const std::wstring list = entry.substr(0, entry.rfind(L'\\') + 1);
+        std::vector<int> all;
+        std::set<std::wstring> classes, keys;
+        for (int n = 1; n <= kListed; n++) {
+            const std::wstring camera = n == 1 ? L"x" : n == 2 ? L"y" : L"many" + std::to_wstring(n);
+            CHECK(cameraNumber(camera) == n && isListed(n) == (n <= kAlways));
+            if (n == 1) CHECK(!RegCreateKeyExW(own, (list + entryKey(1)).c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr, &installed, nullptr) && !RegSetValueExW(installed, L"CLSID", 0, REG_SZ, (const BYTE *)L"first", 12) && !RegCloseKey(installed));
+            if (n > kAlways) CHECK(!RegCreateKeyExW(own, (list + entryKey(n)).c_str(), 0, nullptr, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, nullptr, &installed, nullptr) && !RegCloseKey(installed));  // nothing lasting fits in this test's key
+            listCamera(camera);
+            CHECK(isListed(n));
+            wchar_t is[64] = L"", name[64] = L"";
+            DWORD a = sizeof is, b = sizeof name;
+            if (n > kAlways) CHECK(!RegGetValueW(HKEY_CURRENT_USER, (list + entryKey(n)).c_str(), L"CLSID", RRF_RT_REG_SZ, nullptr, is, &a) && entryClass(n) == is &&
+                                   !RegGetValueW(HKEY_CURRENT_USER, (list + entryKey(n)).c_str(), L"FriendlyName", RRF_RT_REG_SZ, nullptr, name, &b) && usualName(n) == name);
+            all.insert(all.begin() + n / 2, n), classes.insert(entryClass(n)), keys.insert(entryKey(n));
+        }
+        CHECK((int)classes.size() == kListed && (int)keys.size() == kListed && entryClass(2) == L"{6E2A4C65-7F3B-4E0B-9B52-3D0C2E5A9E01}" && entryClass(16) == L"{6E2A4C8D-7F3B-4E0B-9B52-3D0C2E5A9E01}");
+        for (int n = 1; n <= kListed; n++) CHECK(all[entryFor(all, n)] == n);
+        listCamera(L"one too many");
+        CHECK(cameraNumber(L"one too many") == 17 && !isListed(17));
+        renameCamera(L"many4", L"Door"), renameCamera(L"many4", L"");
+        CHECK(isListed(4));  // back to its usual name, not gone
+        for (int n = 3; n <= kListed; n++) nameEntry(n, L"");
+        CHECK(!isListed(3) && !isListed(16));
+        RegDeleteKeyW(own, (list + entryKey(1)).c_str());
+    }
     {  // a camera goes on where it was when it was last used, in another mode too, and each has its own
         using namespace ps3eye;
         Plain s;
@@ -191,8 +277,24 @@ static void whoTest() {
         CHECK(fabs(gives / (0.03 * rate) - 1) < 0.03 && ac.sent().blue == 300);
         ac.resume(cam, s, Kept(), 640, 60);
         CHECK(ac.sent().lines < 0 && ac.sent().red < 0);  // nothing of the camera before
+        {  // no pattern is the same as one of nothing
+            DarkMaps none, zero;
+            none.w = zero.w = 320, none.h = zero.h = 240, none.lines = zero.lines = 0;
+            for (int c = 0; c < 4; c++) none.black[0][c] = zero.black[0][c] = (int16_t)(1100 + c), none.black[1][c] = zero.black[1][c] = (int16_t)(1300 - c);
+            zero.fixed.assign(320 * 240, 0);
+            std::vector<int16_t> a(320 * 240), b(320 * 240, 1);
+            darkOffsetsFor(none, 40 | 90ull << 8 | 128ull << 16 | 200ull << 24 | 100ull << 32, a.data()), darkOffsetsFor(zero, 40 | 90ull << 8 | 128ull << 16 | 200ull << 24 | 100ull << 32, b.data());
+            CHECK(a == b);
+        }
         HKEY k;
-        CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, L"SOFTWARE\\PS3 Eye Camera", 0, nullptr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &k, nullptr));
+        CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, L"SOFTWARE\\PS3 Eye Camera", 0, nullptr, 0, KEY_SET_VALUE | KEY_QUERY_VALUE | KEY_WOW64_64KEY, nullptr, &k, nullptr));
+        auto written = [&] { FILETIME t = {}; RegQueryInfoKeyW(k, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &t); return (uint64_t)t.dwHighDateTime << 32 | t.dwLowDateTime; };
+        rememberCamera(L"6&port&a", L"kept_c");
+        uint64_t when = written();
+        Sleep(30), rememberCamera(L"6&port&a", L"kept_c");
+        CHECK(written() == when);  // the same again isn't written
+        Sleep(30), rememberCamera(L"6&port&a", L"kept_d");
+        CHECK(written() != when);
         for (const wchar_t *bad : {L"", L"x", L"99999999999999999999 1 1 1 0 1 1 1 0 255 0", L"9999999999999999999 nan 1 1 0 1 1 1 0 255 0", L"9999999999999999999 1 1 1 0 1 1 1 0 0 0", L"9999999999999999999 1 1 1 99 1 1 1 0 255 0"}) {
             RegSetValueExW(k, L"last kept_c", 0, REG_SZ, (const BYTE *)bad, (DWORD)(wcslen(bad) + 1) * 2);
             const Kept c = keptFor(L"kept_c");
@@ -207,11 +309,7 @@ static void whoTest() {
     }
     RegOverridePredefKey(HKEY_CURRENT_USER, nullptr), RegOverridePredefKey(HKEY_LOCAL_MACHINE, nullptr);
     RegCloseKey(own), RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
-    const std::wstring sub = std::wstring(dir) + L"\\PS3 Eye Camera\\dark";
-    for (const std::wstring f : {std::wstring(L"dark5-port_a"), std::wstring(L"bias5-port_b"), std::wstring(L"dark5-port_d"), std::wstring(L"dark5-port_e"), L"bias5-" + fresh}) DeleteFileW((sub + L"\\" + f + L"-640-60.bin").c_str());
-    DeleteFileW((sub + L"\\pixels1-port_a.bin").c_str());
-    for (const wchar_t *f : {L"port_a", L"port_b", L"port_d"}) DeleteFileW((sub + L"\\masked1-" + f + L".bin").c_str());
-    RemoveDirectoryW(sub.c_str()), RemoveDirectoryW((std::wstring(dir) + L"\\PS3 Eye Camera").c_str()), RemoveDirectoryW(dir);
+    std::filesystem::remove_all(dir, gone);
     SetEnvironmentVariableW(L"LOCALAPPDATA", was), SetEnvironmentVariableW(L"ProgramData", wasAll);
 }
 
@@ -399,6 +497,64 @@ static void selfTest() {
             oldest = (std::max)(oldest, id - last[id % 2 ^ 1]);
         }
         CHECK(oldest < 30);  // Processor::beginMerge
+    }
+    {  // Something moves fast: the exposure gets shorter and the gain makes up for it, in good light only, and only then.
+        using namespace ps3eye;
+        unsigned seed = 7;
+        auto rnd = [&] { seed = seed * 1664525 + 1013904223; return (seed >> 8) / 16777216.0; };
+        std::vector<double> tex(1024 * 480);  // blotches of 32 pixels
+        for (int y = 0; y < 480; y++) for (int x = 0; x < 1024; x++) if (!(x % 32) && !(y % 32)) tex[y * 1024 + x] = rnd();
+        for (int y = 0; y < 480; y++) for (int x = 0; x < 1024; x++) tex[y * 1024 + x] = tex[(y & ~31) * 1024 + (x & ~31)];
+        // what: 0 nothing moves, 1 a box of 200 x 200 moves, 2 it only flickers, 3 lamp bands over all. noise in codes.
+        auto draw = [&](std::vector<uint8_t> &f, int i, int what, double speed, double level, double noise) {
+            const double flash = 1 + 0.4 * sin(i * 1.9);
+            for (int y = 0; y < 480; y++) for (int x = 0; x < 640; x++) {
+                const bool box = x >= 220 && x < 420 && y >= 140 && y < 340 && what;
+                double v = level * (0.4 + 0.6 * tex[y * 1024 + x + (box ? (int)(i * speed) % 380 : 0)]);
+                if (what == 2 && box) v *= flash;
+                if (what == 3) v *= 1 + 0.15 * sin(y / 25.0 + i * 2.1), v *= box ? 1 : 1;
+                f[y * 640 + x] = (uint8_t)fmin(fmax(v + 8 + noise * (rnd() + rnd() + rnd() + rnd() - 2) * 1.7, 0), 255);
+            }
+        };
+        std::vector<uint8_t> f(640 * 480);
+        double got[4] = {}, moved[3] = {};
+        for (int what : {0, 2, 3}) {
+            Motion m;
+            for (int i = 0; i < 40; i++) draw(f, i, what, 0, 130, 6), got[what] = fmax(got[what], m.frame(f.data(), 640, 480, 1));
+        }
+        for (int k = 0; k < 3; k++) {
+            Motion m;
+            const double by[] = {8, 20, 45};
+            double sum = 0;
+            for (int i = 0; i < 9; i++) { draw(f, i, 1, by[k], 130, 6); const double g = m.frame(f.data(), 640, 480, 1); if (i) sum += g; }
+            moved[k] = sum;  // 8 pairs, in cells of 8 pixels: so in pixels a frame
+        }
+        printf("movement: %.1f, %.1f and %.1f pixels a frame where it is 8, 20 and 45; %.1f where nothing moves, %.1f a flickering screen, %.1f lamp bands\n", moved[0], moved[1], moved[2], got[0] * 8, got[2] * 8, got[3] * 8);
+        CHECK(fabs(moved[0] - 8) < 3 && fabs(moved[1] - 20) < 5 && fabs(moved[2] - 45) < 6 && !got[0] && !got[2] && !got[3]);
+        for (int kind : {0, 1, 2, 3}) {  // good light at 30 fps; dim light; two exposures; switched off
+            Camera cam;
+            AutoControl ac;
+            Plain s;
+            s.autoExposure = s.quick = 1, s.hdr = kind == 2, s.antiFlicker = kFlicker50, s.flickerSoft = 1, s.whiteBalance = kWbManual, s.lowLatency = 0;
+            if (kind == 3) s.quick = 0;
+            int before = 0, during = 0, after = 0, gain = 0, late = -1, steps = 0;
+            double light[2] = {}, worst = 0;
+            for (int i = 0; i < 300; i++) {
+                const Camera::AutoValues v = ac.sent();
+                const double g = v.lines < 0 ? 1 : gainOf((v.gain >> 4 & 1) * 16 + (v.gain >> 5 & 1) * 16 + (v.gain & 15)), all = v.lines < 0 ? 255 : v.lines * g * v.lift;
+                Camera::Live l = {v.lines, v.lines < 0 ? 0 : stepOf(g), 128, 128, 128, v.lift};
+                if (kind == 2) l.turn = i & 1 ? Camera::kShort : Camera::kLong;
+                draw(f, i, i >= 120 && i < 200, 20, fmin((kind == 1 ? 0.02 : 0.34) * (v.lines < 0 ? 255 : v.lines * g), 240), 2 * g);
+                ac.frame(f.data(), 640, 480, 30, cam, s, &l);
+                if (i == 119) before = v.lines, light[0] = all;
+                if (i > 120 && late < 0 && v.lines < before * 0.9) late = i - 120;
+                if (i == 199) during = v.lines, gain = l.gain, light[1] = all;
+                if (i > 100) steps += v.lines != ac.sent().lines, worst = fmax(worst, fabs(log(all / light[0])) * (i > 119));
+                after = v.lines;
+            }
+            printf("%s: %d lines, %d while something moves (%d frames later, gain %.1f), then %d; %d changes, light within %.0f %%\n", kind == 0 ? "good light" : kind == 1 ? "dim light" : kind == 2 ? "two exposures" : "switched off", before, during, late, gainOf(gain), after, steps, 100 * worst);
+            CHECK(kind ? during == before : during < before * 0.6 && late <= 5 && after == before && steps <= 4 && worst < 0.1);
+        }
     }
     {  // A dark object before a sunlit window (a third of the picture, 1 to 8 times what fills a pixel in a whole frame) and
         // clouds that change the light by a third: two exposures all the time, the object isn't left in the dark, and the exposure glides.
@@ -958,13 +1114,13 @@ static void selfTest() {
                     for (int i = 0; i < w * h; i++) was += (then[i] - meanWas) * is[i], left += (shown[i] - mean) * is[i], sum += is[i] * is[i];  // how much of it is in there
                     // Each pixel's own noisy value says how bright it is there, so near black a part stays; what is well under a code (gain 1, partly 320 x 240) can't be written.
                     if (step && light > 3) most = (std::max)(most, fabs(left / sum) * w / 640);
-                    if (step && light < 3) dim = (std::max)(dim, fabs(left / sum));
+                    if (step && light < 3) dim = (std::max)(dim, fabs(left / sum) * w / 640);
                     CHECK(fabs(was / sum - 1) < 0.15);
                 }
             }
         }
-        printf("pixels evened out: at most %.0f %% of it is left (twice that at 320 x 240), near black %.0f %%; neighbours alike %.3f\n", most * 100, dim * 100, alike);
-        CHECK(most < 0.2 && dim < 0.65 && fabs(alike) < 0.05);
+        printf("pixels evened out: at most %.0f %% of it is left (twice that at 320 x 240), near black %.0f %% (the same); neighbours alike %.3f\n", most * 100, dim * 100, alike);
+        CHECK(most < 0.2 && dim < 0.4 && fabs(alike) < 0.05);
         // Nothing known: the same picture to the byte as without.
         static EvenPixels e;
         evenPixelsFor(32ull | 128 << 8 | 128 << 16 | 128ull << 24, e);
@@ -976,6 +1132,87 @@ static void selfTest() {
         // A room instead of a white screen is seen.
         for (auto &m : means) for (int i = 0; i < n; i++) m[i] += (float)((i % 640 / 3 + i / 640 / 3) % 2 * 1.5);
         CHECK(pixelMap(means, map) > 0.15);
+    }
+    {  // white stays white beside black, with either demosaic and with shading, which goes over it
+        int bad = 0;
+        for (int w : {320, 640}) for (int k = 0; k < 8; k++) for (int period : {2, 4, 6, 8, 16}) for (int way = 0; way < 3; way++) {
+            const int h = w * 3 / 4;
+            ps3eye::Settings s;
+            s.demosaic = k & 1, s.sharpen = k & 2, s.shading = k >> 2, s.antiFlicker = 0;
+            ps3eye::Processor p;
+            uint16_t shade[ps3eye::kShadeN];
+            std::fill_n(shade, ps3eye::kShadeN, (uint16_t)6000);
+            p.configure(w, h), p.set(s), p.setShading(shade);
+            std::vector<uint8_t> in(w * h), out(w * h * 2);
+            for (int i = 0; i < w * h; i++) in[i] = ((way != 1 ? i % w / period : 0) + (way ? i / w / period : 0)) & 1 ? 255 : 0;
+            p.begin(ps3eye::Format::YUY2, out.data(), false, 1), p.rows(in.data(), h);
+            for (int y = 8; y < h - 8; y++) for (int x = 8; x < w - 8; x++) {
+                bool white = true;
+                for (int d = 0; d < 9; d++) white &= in[(y + d / 3 - 1) * w + x + d % 3 - 1] == 255;
+                bad += white && out[((size_t)y * w + x) * 2] < 200;
+            }
+        }
+        printf("white beside black: %d pixels turned dark\n", bad);
+        CHECK(!bad);
+    }
+    {  // Processor::patches: strong grain in a first frame, where there is no average yet, goes down on both sides of an edge, and the edge stays
+        using namespace ps3eye;
+        const int W = 640, H = 480;
+        std::vector<uint8_t> in(W * H), out[2] = {std::vector<uint8_t>(W * H * 3), std::vector<uint8_t>(W * H * 3)};
+        std::mt19937 r(5);
+        std::normal_distribution<double> grain(0, 5);
+        for (int i = 0; i < W * H; i++) in[i] = (uint8_t)lround((i % W < W / 2 ? 90 : 170) + grain(r));
+        double err[2] = {}, side[2][2] = {};
+        for (int on = 0; on < 2; on++) {
+            Plain s;
+            s.denoise = on, s.demosaic = 0, s.shading = 0, s.adjust = 0;
+            Processor p;
+            p.configure(W, H), p.set(s), p.process(in.data(), Format::RGB24, out[on].data(), false);
+            auto at = [&](int x, int y) { return (double)out[on][(y * W + x) * 3 + 1]; };
+            for (int y = 8; y < H - 8; y++)
+                for (int x = W / 2 - 1 - (y & 1); x < W / 2 + 2; x += 2) side[on][x >= W / 2] += at(x, y);
+            for (int half = 0; half < 2; half++) {
+                double a = 0, b = 0, n = 0;
+                for (int y = 8; y < H - 8; y++) for (int x = half * W / 2 + 8 + (y & 1); x < (half + 1) * W / 2 - 8; x += 2) a += at(x, y), b += at(x, y) * at(x, y), n++;
+                err[on] += b / n - a / n * a / n;
+            }
+        }
+        const double edge = (side[1][1] - side[1][0]) / (side[0][1] - side[0][0]);
+        double mesh = 0;  // how far the two kinds of green are apart, over 5 x 5 cells: seen as a fine mesh
+        int meshes = 0;
+        for (int y = 16; y < H - 16; y += 10) for (int x = 16; x < W - 16; x += 10) {
+            if (x > W / 2 - 16 && x < W / 2 + 8) continue;
+            double d = 0;
+            for (int v = 0; v < 10; v += 2) for (int u = 0; u < 10; u += 2) d += (out[1][((y + v) * W + x + u) * 3 + 1] - out[1][((y + v + 1) * W + x + u + 1) * 3 + 1]) / 25.0;
+            mesh += d * d, meshes++;
+        }
+        mesh = sqrt(mesh / meshes);
+        printf("strong grain without an average: %.2f of it left, an edge keeps %.3f of its height, the greens %.2f codes apart\n", sqrt(err[1] / err[0]), edge, mesh);
+        CHECK(err[1] < err[0] * 0.25 && fabs(edge - 1) < 0.02 && mesh < 0.6);
+    }
+    {  // Processor::setSqueezed: noise that neighbours share is not motion, in a compressed picture
+        using namespace ps3eye;
+        const int W = 320, H = 240;
+        double change[2] = {};
+        for (int on = 0; on < 2; on++) {
+            Plain s;
+            s.denoise = 1, s.demosaic = 0, s.shading = 0, s.adjust = 0;
+            Processor p;
+            p.configure(W, H), p.set(s), p.setSqueezed(on != 0);
+            std::mt19937 r(6);
+            std::normal_distribution<double> g;
+            std::vector<uint8_t> in(W * H), out(W * H * 3), last;
+            std::vector<double> shared(W * H / 36 + W);
+            for (int f = 0; f < 60; f++) {
+                for (double &v : shared) v = 1.5 * g(r);
+                for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) in[y * W + x] = (uint8_t)lround(110 + 3 * g(r) + shared[y / 6 * (W / 6) + x / 6]);
+                p.process(in.data(), Format::RGB24, out.data(), false);
+                if (f >= 50) for (int i = 1; i < W * H * 3; i += 3) change[on] += pow(out[i] - last[i], 2) / (W * H * 10);
+                last = out;
+            }
+        }
+        printf("noise that neighbours share: still parts change by %.2f codes, %.2f when it is known\n", sqrt(change[0]), sqrt(change[1]));
+        CHECK(change[1] < change[0] * 0.5);
     }
     for (double drift : {0.0, 0.003}) {  // light bands: a 25 % 100 Hz light (plus 8 % 2nd harmonic) at 640x480 60 fps is removed
         // to under 2 %; also with the mains 0.18 % too fast (lamps follow it exactly: recordings of 20 December, looked at again on the 24th)
@@ -1126,6 +1363,30 @@ static void selfTest() {
         CHECK(fabs(red[0] - red[1]) < 0.3);
         CHECK(dark[0] < darkAlone * 1.1 && dark[1] < darkAlone * 1.3);
     }
+    {  // Small lamps on a light wall, beside a sunlit window as bright as is ever counted: they stay white. The local curve makes such a
+        // lamp brighter still, which once read past the tone curve's end.
+        using ps3eye::Camera;
+        const int W = 640, H = 480;
+        std::vector<uint8_t> bay(W * H), out(W * H * 3);
+        Plain s;
+        s.denoise = 0, s.demosaic = 0, s.antiFlicker = ps3eye::kFlickerOff;
+        ps3eye::Processor p;
+        p.configure(W, H), p.set(s), p.setLift(1);
+        int least = 255;
+        for (int n = 0; n < 160; n++) {
+            const bool brief = n & 1;
+            const double much = brief ? 1 / 9.0 : 1;
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                const double l = (x < 200 ? 8 : x % 64 < 2 && y % 64 < 2 ? 8 : 0.25) * much * 240;
+                bay[y * W + x] = Camera::encoded((int)(ps3eye::Processor::blackIn + 64 * (std::min)(l, 1000.0)));
+            }
+            p.setExposure(brief ? 56 : 508, brief ? Camera::kShort : Camera::kLong, (float)much);
+            p.begin(ps3eye::Format::RGB24, out.data(), false, n + 1), p.rows(bay.data(), H);
+            if (n > 140) for (int y = 64; y < H; y += 64) for (int x = 256; x < W; x += 64) least = (std::min)(least, (int)out[(y * W + x) * 3 + 1]);
+        }
+        printf("small lamps on a light wall beside a sunlit window: %d or brighter\n", least);
+        CHECK(least > 245);
+    }
     for (const int fps : {60, 120}) {  // A room at 0.15 of white under a window of 3 times white, bluish, with stripes of 10 %: the room stays as it is with one
         // exposure, the stripes show and the blue stays blue. At 120 fps with one bright pixel in fifty full by mistake.
         using ps3eye::Camera;
@@ -1263,7 +1524,16 @@ static void selfTest() {
         const double step = feed(42, H, 300);
         printf("two exposures, half a frame lost: at the start %s, then %s; later the halves differ by %.1f\n", alone ? "not shown" : "SHOWN", both ? "shown" : "NOT SHOWN", step);
         CHECK(alone && both && fabs(step) < 1.5);
+        // Dark frames: "every mode" is really every one, once; the shorter list has all that programs are offered.
+        const auto every = ps3eye::darkModes(), bias = ps3eye::biasModes(L"nobody");
+        auto in = [](const auto &l, int w, int f) { return std::count(l.begin(), l.end(), std::pair<int, int>(w, ps3eye::darkRate(w, f))); };
+        for (int w : {640, 320}) for (int f : Camera::rates(w)) CHECK(in(every, w, f) == 1);
+        for (auto m : bias) CHECK(in(every, m.first, m.second) == 1);
+        CHECK(bias.size() == 22);
+        printf("dark frames: %.0f s one mode, %.1f minutes all %d\n", ps3eye::darkSeconds({{640, 60}}), ps3eye::darkSeconds(every) / 60, (int)every.size());
         CHECK(Camera::exactRate(640, 40) == 40 && ps3eye::darkRate(640, 40) == 50 && ps3eye::darkRate(320, 40) == 40 && Camera::rateFor(320, 90) == 93 && ps3eye::darkRate(320, 93) == 90 && Camera::rateFor(320, 137) == 140);
+        CHECK(Camera::rateFor(640, 150) == 150 && Camera::exactRate(640, 150) == 150 && Camera::rateFor(640, 140) == 135 && Camera::rateFor(640, 125) == 120 && Camera::rateFor(Camera::kNarrow, 60) == 150 && Camera::exactRate(Camera::kNarrow, 150) == 150 && ps3eye::darkRate(640, 150) == 135);
+        CHECK(ps3eye::darkMode(Camera::kNarrow, 150) == ps3eye::DarkMode(640, 135) && ps3eye::darkMode(640, 40) == ps3eye::DarkMode(640, 50));
         CHECK(ps3eye::darkFits(1168) && !ps3eye::darkFits(560) && !ps3eye::darkFits(880));  // 8.7 and 13.8: what two damaged ones had
     }
     for (int fps : {60, 90, 120}) {  // Two exposures in turn under a lamp that pulses by 25 % at 100 Hz, wall and lamp shade of 0.3 and 2 times white:
@@ -1346,7 +1616,7 @@ static void selfTest() {
 static void selfTest2() {
     ps3eye::Processor::blackIn = ps3eye::kBlackOut;
     ps3eye::Processor::toned = false;
-    const int w = 16, h = 6;
+    const int w = 64, h = 16;
     uint8_t bay[w * h], out[w * h * 3];
     ps3eye::Processor p;
     p.configure(w, h);
@@ -1420,9 +1690,11 @@ static void selfTest2() {
         CHECK(cal.finish(junk) == ps3eye::kCalTooDark);
     }
     // Row by row in uneven steps gives exactly the whole-frame result, in every format and
-    // orientation, with the noise filter and shading running on both. The second one does without SSSE3, as on an old processor.
+    // orientation, with the noise filter and shading running on both. The second one
+    // does without AVX2, and every other time without SSSE3 too, as on an old processor.
     {
-        const bool can = ps3eye::Processor::shuffles;
+        const bool can = ps3eye::Processor::shuffles, wide = ps3eye::Processor::wide;
+        printf("this processor: %s\n", wide ? "AVX2" : can ? "SSSE3" : "SSE2");
         std::vector<uint8_t> b(W * H), o1(W * H * 3), o2(W * H * 3);
         ps3eye::Processor p1, p2;
         p1.configure(W, H), p2.configure(W, H);
@@ -1436,14 +1708,49 @@ static void selfTest2() {
             for (int k = 0; k < 3; k++) {
                 for (int i = 0; i < W * H; i++) b[i] = (uint8_t)((i * 2654435761u + v * 77 + k * 5) >> 24);
                 p1.process(b.data(), fm, o1.data(), v & 1);
-                ps3eye::Processor::shuffles = false;
+                ps3eye::Processor::shuffles = can && v & 1, ps3eye::Processor::wide = false;
                 p2.begin(fm, o2.data(), v & 1);
                 bool done = false;
                 for (int r = 0; !done; r = r + 1 + (r * 7 + v) % 9) done = p2.rows(b.data(), r > H ? H : r);
-                ps3eye::Processor::shuffles = can;
+                ps3eye::Processor::shuffles = can, ps3eye::Processor::wide = wide;
                 CHECK(o1 == o2);
             }
         }
+    }
+    // Helpers change nothing in the picture, however the rows come in, and are gone with their processor. NV12 is I420 with u and v in turn.
+    {
+        auto threads = [] {
+            int n = 0;
+            THREADENTRY32 t = {sizeof t};
+            const HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            for (BOOL more = Thread32First(all, &t); more; more = Thread32Next(all, &t)) n += t.th32OwnerProcessID == GetCurrentProcessId();
+            CloseHandle(all);
+            return n;
+        };
+        const int W = 640, H = 480, most = ps3eye::Processor::helpers, before = threads();
+        for (int hdr = 0; hdr < 2; hdr++) {
+            std::vector<uint8_t> b(W * H), o1(W * H * 3 / 2), o2(o1.size()), woven(o1.size());
+            ps3eye::Processor alone, helped;
+            Plain s;
+            s.denoise = 1, s.sharpen = 2, s.vibrance = 40, s.demosaic = 2;
+            for (ps3eye::Processor *p : {&alone, &helped}) p->configure(W, H), p->set(s), p->setLight(300, 510, 60);
+            for (int n = 0; n < 60; n++) {
+                for (int i = 0; i < W * H; i++) b[i] = (uint8_t)((std::min)(20 + (i % W + n * 3) % W / 3 + i / W / 8 + (int)((i * 2654435761u + n * 77777u) >> 28), 255));
+                if (hdr) for (ps3eye::Processor *p : {&alone, &helped}) p->setExposure(n & 1 ? 40 : 400, n & 1 ? ps3eye::Camera::kShort : ps3eye::Camera::kLong, n & 1 ? 10.0f : 1.0f, 1, 1.5f, 2, 1);
+                ps3eye::Processor::helpers = 0;
+                alone.begin(Format::I420, o1.data(), false, n + 1), alone.rows(b.data(), H);
+                ps3eye::Processor::helpers = 2;
+                helped.begin(Format::NV12, o2.data(), false, n + 1);
+                for (int r = 0; r < H;) helped.rows(b.data(), r = (std::min)(H, r + 64 + n * 37 % 400));
+                memcpy(woven.data(), o1.data(), W * H);
+                for (int i = 0; i < W * H / 4; i++) woven[W * H + 2 * i] = o1[W * H + i], woven[W * H + 2 * i + 1] = o1[W * H * 5 / 4 + i];
+                CHECK(woven == o2);
+            }
+            CHECK(threads() >= before + 2);
+        }
+        ps3eye::Processor::helpers = most;
+        for (int i = 0; i < 100 && threads() > before; i++) Sleep(10);
+        CHECK(threads() <= before);
     }
     {  // more contrast leaves no gaps in the histogram, with and without the noise filter, and averages stay right to a tenth of a code
         const int W = 640, H = 480;
@@ -1485,13 +1792,87 @@ static void selfTest2() {
         for (double m : mean) CHECK(fabs(m - fine[1][1600] / 256.0) < 0.05);
     }
     whoTest();
-    for (int R : {360, 400}) {  // showRows: exactly the middle of the whole picture, in every format and with everything on, and there before the frame ends
-        const int W = 640, H = 480, C = (H - R) / 2;
-        std::vector<uint8_t> bay(W * H), all(W * H * 3), mid(W * R * 3);
+    {  // The camera's JPEG files (made-up here), in pieces that end anywhere; and damaged ones, which must do no harm.
+        static const char kFile[] =
+        "/9j/2wBDAAQDAwQDAwQEAwQFBAQFBgoHBgYGBg0JCggKDw0QEA8NDw4RExgUERIXEg4PFRwVFxkZGxsbEBQdHx0aHxgaGxr/2wBDAQQFBQYFBgwHBwwaEQ8RGhoaGhoaGhoaGhoaGhoaGhoaGhoaGh"
+        "oaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhr/wAARCAAQACADASEAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEG"
+        "E1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5us"
+        "LDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEI"
+        "FEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyM"
+        "nK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyHR7P7vFegaPZ/d4r4/CUz9Ur0D0DR7P7vFegaPZ/d4r7DCUz5+vQPl/R7P7vFegaPZ/d4r5/CUz9Ar0D0DR7P7vFegaP"
+        "Z/d4r7DCUz5+vQP/2Q==";
+        std::vector<BYTE> file(2048);
+        DWORD len = (DWORD)file.size();
+        CHECK(CryptStringToBinaryA(kFile, 0, CRYPT_STRING_BASE64, file.data(), &len, nullptr, nullptr));
+        file.resize(len);
+        const int W = 64, H = 16;
+        std::mt19937 r(3);
+        ps3eye::JpegIn j;
+        std::vector<uint8_t> out(W * H + 64);
+        int worst = 0, whole = 0, refused = 0;
+        for (int t = 0; t < 20000; t++) {
+            std::vector<BYTE> f = file;
+            if (t >= 50) {
+                for (int k = 1 + r() % 3; k--;) f[r() % 4 ? 560 + r() % (len - 560) : r() % len] = (BYTE)r();
+                if (r() % 4 == 0) f.resize(r() % len);
+            }
+            std::fill(out.begin(), out.end(), (uint8_t)0xA5);
+            j.begin(W, H);
+            int rows = 0;
+            for (size_t at = 0, n; at < f.size() && rows >= 0; at += n) n = (std::min)((size_t)(1 + r() % 500), f.size() - at), rows = j.feed(f.data() + at, n, out.data());
+            CHECK(rows <= H && std::all_of(out.begin() + W * H, out.end(), [](uint8_t v) { return v == 0xA5; }));
+            if (t >= 50) { whole += rows == H, refused += rows < 0; continue; }
+            CHECK(rows == H);
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) worst = (std::max)(worst, abs(out[y * W + x] - (x & 1 ? x & 2 ? 170 - 2 * (x / 4) + 2 * y : 90 + 3 * (x / 4) + y : 60 + 4 * (x / 2) + 2 * y)));
+        }
+        printf("jpeg: at most %d codes off; of 19950 damaged ones %d refused, %d whole all the same\n", worst, refused, whole);
+        CHECK(worst <= 4 && refused > 1000);
+        static const char kFine[] =  // the same picture with the finest tables: another way through the decoder
+        "/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/2wBDAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ"
+        "EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAARCAAQACADASEAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEG"
+        "E1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5us"
+        "LDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEI"
+        "FEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyM"
+        "nK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD8h/ht4a/49/3f93t9K/QD4beGv+Pf93/d7fSv4/4Iy3+D7v8AL09D/VDiXhr+J+779D9APht4a/49/wB3/d7fSv0A+G3h"
+        "r/j3/d/3e30r+wOCMt/g+7/L09D+f+JeGv4n7vv0P5f/AIbeGv8Aj3/d/wB3t9K/QD4beGv+Pf8Ad/3e30r+f+CMt/g+7/L09D/QDiXhr+J+779D9APht4a/49/3f93t9K/QD4beGv8Aj3/d/wB3t9"
+        "K/sDgjLf4Pu/y9PQ/n/iXhr+J+779D/9k=";
+        file.resize(4096), len = (DWORD)file.size();
+        CHECK(CryptStringToBinaryA(kFine, 0, CRYPT_STRING_BASE64, file.data(), &len, nullptr, nullptr));
+        worst = 0;
+        for (int t = 0; t < 50; t++) {
+            std::fill(out.begin(), out.end(), (uint8_t)0xA5);
+            j.begin(W, H);
+            int rows = 0;
+            for (size_t at = 0, n; at < len && rows >= 0; at += n) n = (std::min)((size_t)(1 + r() % 500), (size_t)len - at), rows = j.feed(file.data() + at, n, out.data());
+            CHECK(rows == H && std::all_of(out.begin() + W * H, out.end(), [](uint8_t v) { return v == 0xA5; }));
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) worst = (std::max)(worst, abs(out[y * W + x] - (x & 1 ? x & 2 ? 170 - 2 * (x / 4) + 2 * y : 90 + 3 * (x / 4) + y : 60 + 4 * (x / 2) + 2 * y)));
+        }
+        printf("jpeg, finest tables: at most %d codes off\n", worst);
+        CHECK(worst <= 2);
+    }
+    {  // narrow rows in packets that end anywhere: 32 columns on either side mirror their neighbours, colour for colour
+        ps3eye::Camera c;
+        std::vector<uint8_t> in(576 * 40), out;
+        for (size_t i = 0; i < in.size(); i++) in[i] = (uint8_t)(i * 2654435761u >> 24);
+        for (size_t at = 0, len = 4084; at < in.size(); at += len) {
+            const uint8_t *p = in.data() + at;
+            const int n = c.widen(p, (int)(std::min)(len, in.size() - at));
+            CHECK(n % 640 == 0);
+            out.insert(out.end(), p, p + n);
+        }
+        CHECK(out.size() == 640 * 40);
+        for (int y = 0; y < 40; y++) for (int x = 0; x < 640; x++) {
+            const int k = x < 32 ? 32 - x : x < 608 ? x - 32 : 575 - (x - 607);
+            CHECK(out[y * 640 + x] == in[y * 576 + k]);
+        }
+    }
+    for (const auto &[K, R] : {std::pair<int, int>{640, 360}, {640, 400}, {576, 432}, {576, 324}}) {  // showRows and showColumns: exactly the middle of the whole picture, in every format and with everything on, and there before the frame ends
+        const int W = 640, H = 480, C = (H - R) / 2, B = (W - K) / 2;
+        std::vector<uint8_t> bay(W * H), all(W * H * 3), mid(K * R * 3);
         Plain s;
         s.denoise = 1, s.flip = 1, s.tone = 1;
         ps3eye::Processor whole, part;
-        whole.configure(W, H), part.configure(W, H), part.showRows(R);
+        whole.configure(W, H), part.configure(W, H), part.showRows(R), part.showColumns(K);
         whole.set(s), part.set(s);
         for (int n = 0; n < 12; n++) {
             const ps3eye::Format f = n % 3 == 0 ? ps3eye::Format::RGB24 : n % 3 == 1 ? ps3eye::Format::YUY2 : ps3eye::Format::I420;
@@ -1505,9 +1886,10 @@ static void selfTest2() {
             const std::vector<uint8_t> then = mid;
             CHECK(r == H || part.rows(bay.data(), H));
             CHECK(mid == then);
-            const int line = f == ps3eye::Format::RGB24 ? W * 3 : f == ps3eye::Format::YUY2 ? W * 2 : W;
-            CHECK(!memcmp(mid.data(), all.data() + C * line, R * line));
-            if (f == ps3eye::Format::I420) for (int p = 0; p < 2; p++) CHECK(!memcmp(mid.data() + W * R + p * W * R / 4, all.data() + W * H + p * W * H / 4 + C / 2 * W / 2, W * R / 4));
+            const int each = f == ps3eye::Format::RGB24 ? 3 : f == ps3eye::Format::YUY2 ? 2 : 1;
+            for (int y = 0; y < R; y++) CHECK(!memcmp(mid.data() + y * K * each, all.data() + ((C + y) * W + B) * each, K * each));
+            if (f == ps3eye::Format::I420) for (int p = 0; p < 2; p++) for (int y = 0; y < R / 2; y++)
+                CHECK(!memcmp(mid.data() + K * R + p * K * R / 4 + y * K / 2, all.data() + W * H + p * W * H / 4 + (C / 2 + y) * W / 2 + B / 2, K / 2));
         }
     }
     CHECK(ps3eye::cameraId(L"\\\\?\\usb#vid_1415&pid_2000&mi_00#6&1A2B3C4&1&0000#{4cff9941}") == L"6&1a2b3c4&1&0000" && ps3eye::cameraId(L"x").empty());
@@ -1693,6 +2075,9 @@ static void selfTest2() {
     for (int i = 0; i < w * h * 3; i++) CHECK(abs(out[i] - 200) <= 1);
     {  // The noise filter's exact output (it changes with every change to the filter): noise, moving squares, a gradient, black
        // and white areas and pure noise. A change here means the filter's picture changed, on purpose or not.
+        for (bool wide : {ps3eye::Processor::wide, false}) {
+        const bool can = ps3eye::Processor::wide;
+        ps3eye::Processor::wide = wide;
         uint32_t hash = 2166136261u;
         for (int w : {320, 640}) for (int strength : {10, 50, 100}) {
             const int h = w * 3 / 4;
@@ -1714,8 +2099,10 @@ static void selfTest2() {
                 for (uint8_t v : o) hash = (hash ^ v) * 16777619u;
             }
         }
-        if (hash != 0x211F2804) printf("noise filter output %08X\n", hash);
-        CHECK(hash == 0x211F2804);
+        if (hash != 0x108F3C05) printf("noise filter output %08X\n", hash);
+        CHECK(hash == 0x108F3C05);
+        ps3eye::Processor::wide = can;
+        }
     }
     {  // No ghosting: a square 50 codes above a noisy background, moving 4 px a frame, leaves no
        // trail, while the still background is still averaged.
@@ -2559,7 +2946,7 @@ static void liftCheck(int w, int fps, int lines, bool filter) {
             for (int i = 0; i < (filter ? 60 : 400); i++) {
                 const uint8_t *b = cam.takeFrame(&q, 1000);
                 if (!b) { printf("no frame\n"); return; }
-                p.setLift(cam.live().total()), p.setExposure(cam.live().lines, cam.live().turn, cam.live().light, cam.live().own, cam.live().redTimes, cam.live().blueTimes, cam.live().asked());
+                follow(p, cam.live());
                 p.process(b, Format::RGB24, out.data(), false);
                 if (i < 28) { last = out; continue; }
                 got++;
@@ -2795,7 +3182,7 @@ static bool handOver(int width, int fps) {
                 const uint8_t *f = cam.takeFrame(&q, 1000);
                 if (!f) return false;
                 if (part || n < settle) ac.frame(f, W, H, fps, cam, s);
-                proc.setLift(cam.live().total()), proc.setExposure(cam.live().lines, cam.live().turn, cam.live().light, cam.live().own, cam.live().redTimes, cam.live().blueTimes, cam.live().asked());
+                follow(proc, cam.live());
                 proc.process(f, ps3eye::Format::RGB24, out.data(), false);
                 if (n < (part ? 12 : settle)) continue;
                 for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) for (int c = 0; c < 3; c++)
@@ -3214,7 +3601,8 @@ int main(int argc, char **argv) {
         double t2, m2, st2;
         const double few = ghostRun(bright, 50, t, m, st, nullptr, true), many = ghostRun(dark, 50, t, m, st, nullptr, true), fixed = ghostRun(dark, 50, t2, m2, st2);
         printf("frames averaged: bright %.0f, dark %.0f (fixed %.0f); dark: trail %+.2f (%+.2f), moving noise %.2f (%.2f), still noise %.2f (%.2f)\n", few, many, fixed, t, t2, m, m2, st, st2);
-        CHECK(few < many / 2 && many > 3 * fixed && fabs(t) < 1 && m < m2 * 1.1 && st < st2);
+        // Before Processor::patches (and calm before it) what moves had 2.32 (2.14); it does a little more for the fixed number, whose averages are younger.
+        CHECK(few < many / 2 && many > 3 * fixed && fabs(t) < 1 && m < 2 && m < m2 * 1.25 && st < st2);
     }
     printf("self-test passed\n");
     ps3eye::Processor::blackIn = ps3eye::kBlackIn;  // from here on the frames are a camera's
@@ -3255,7 +3643,9 @@ int main(int argc, char **argv) {
         ULONGLONG t0 = GetTickCount64();
         const int w1 = argc > 3 ? atoi(argv[2]) : 0, f1 = argc > 3 ? atoi(argv[3]) : 0;  // one mode, or every mode
         int last = 0;
-        int r = ps3eye::captureDark(cam, w1 ? w1 : 640, f1 ? f1 : 75, !w1, [&](const ps3eye::DarkProgress &d) {
+        if (cam.camera().empty()) cam.recognise();
+        const ps3eye::DarkModes modes = w1 ? ps3eye::DarkModes{ps3eye::darkMode(w1, f1)} : argv[1][0] == 'b' ? ps3eye::biasModes(cam.camera()) : ps3eye::darkModes();
+        int r = ps3eye::captureDark(cam, modes, [&](const ps3eye::DarkProgress &d) {
             const int percent = d.percent, w = d.width, f = d.fps;
             if (w * 1000 + f != last) printf("  %d %%: %dx%d at %d fps (%.0f s)\n", percent, w, w * 3 / 4, f, (GetTickCount64() - t0) / 1000.0), last = w * 1000 + f;
             return true;
@@ -3326,7 +3716,7 @@ int main(int argc, char **argv) {
         uint64_t id;
         const uint8_t *bay = cam.beginFrame(&id, 1000);
         if (!bay) { printf("timeout\n"); break; }
-        proc.setLift(cam.live().total()), proc.setExposure(cam.live().lines, cam.live().turn, cam.live().light, cam.live().own, cam.live().redTimes, cam.live().blueTimes, cam.live().asked());
+        follow(proc, cam.live());
         proc.begin(fmt, out.data(), true);
         int r = 0;
         bool done = false;

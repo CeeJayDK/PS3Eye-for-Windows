@@ -11,6 +11,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "jpegin.h"
 #include "settings.h"
 #include "usb.h"
 
@@ -18,7 +19,9 @@ namespace ps3eye {
 
 // Dark frame offsets for gain, white balance and exposure `key` (gain | blue boost << 6 | red << 8 | green << 16 | blue << 24 |
 // exposure lines << 32): per pixel, what to take away from Camera::linear's value (Q6) so that black comes out at kBlackIn.
-void darkOffsetsFor(const DarkMaps &m, uint64_t key, int16_t *off);
+void darkOffsetsFor(const DarkMaps &m, uint64_t key, int16_t *off, double left = 1);  // left: the share of the pattern to take away
+double patternCodes(const DarkMaps &m);
+double patternLeft(double codes, int w);
 // Q6. Frames keep black at 16 of 256: noise goes both ways, and with black near 0, where the sensor puts it by itself, 15 % of the
 // dark pixels were cut off at 0 at 4x gain, which made the dark parts brighter and coloured (measured 24 December). The last step before
 // the picture (Processor::setLift) brings it down to 2.3, code 8.
@@ -26,9 +29,9 @@ static constexpr int kBlackIn = 1024, kBlackOut = 147;
 // The sensor's gain in steps: 0-15 is 1x to 1.94x, 16-31 2x to 3.88x and so on, to 79: 31x.
 double gainOf(int step);
 int stepOf(double gain);  // the nearest step
-// Takes away what every pixel shows of its own in dim light (kPixelLight). at: by Bayer position and raw code after the dark frames, where between
+// Takes away what every pixel shows of its own in dim light (kPixelLight). at: by Bayer position and light in quarter codes, where between
 // the levels that is (<< 9 | 256ths); times: from the map's unit to linear codes (Q6), Q8.
-struct EvenPixels { uint16_t at[4][256]; int times[4]; };
+struct EvenPixels { uint16_t at[4][1024]; int times[4]; };
 void evenPixelsFor(uint64_t key, EvenPixels &e);  // key: as darkOffsetsFor
 void spreadPixels(const std::vector<int8_t> &map, int w, std::vector<int8_t> &by);  // for pictures w wide: kPixelLevels + 1 numbers per pixel, no light first
 // Raw codes from..from + len of a picture, less the dark offsets and that. off and by: the whole picture's.
@@ -53,7 +56,6 @@ struct BothKinds {
 
 class Camera {
 public:
-    Camera();
     ~Camera() { close(); }
     bool open(const std::wstring &path);  // also starts the control thread
     void close();
@@ -64,7 +66,9 @@ public:
     const std::wstring &camera() const { return camera_; }
     void recognise();
 
-    // width 640 or 320; fps is rounded down to a rate the sensor has (see rateFor).
+    // width 640, 320, or kNarrow; fps is rounded down to a rate the sensor has (see rateFor). kNarrow: the frames are still 640 wide, but the
+    // outer 32 columns on either side are not the camera's: they mirror the ones beside them. For showColumns() to leave out.
+    static constexpr int kNarrow = 576;
     bool start(int width, int fps);
     void stop();
     bool dead() const { return dead_; }  // the stream stopped by itself: unplugged, or it sends nothing any more
@@ -86,6 +90,13 @@ public:
     static double exactRate(int width, int fps);  // the same with its fraction (33 is 33.3)
     static std::vector<int> rates(int width);  // every frame rate the camera has at this width, fastest first
     int width() const { return w_; }
+    int widen(const uint8_t *&data, int len);  // of narrow rows, as they arrive; public for the tests
+    // The bridge chip's JPEG encoder, which nobody used in this camera, works on raw pictures too (measured 31 December): 47 KB instead of
+    // 307 at 640 x 480, and at the worst, in the dark at the highest gain, 140. For Settings::compress, and for 640 x 480 at 150 fps, which
+    // USB can't take otherwise. One picture is 3.2 codes off instead of 2.7. Never what is measured: dark, flat and masked rows.
+    static constexpr int kSqueezedOnly = 150;  // that rate; without compression it is 135
+    bool squeezed() const { return squeezed_; }
+    int askedWidth() const { return asked_; }  // what start() was given
     int height() const { return h_; }
     int fps() const { return fps_; }
     std::atomic<uint64_t> badFrames{0};  // frames lost to short, long or broken payloads
@@ -119,7 +130,7 @@ public:
     static constexpr int kHdrLess = 4;  // how much darker the darker frame is without automatic exposure
     // Over 250 one frame in ten had its exposure written too late (measured 26 December). Whether they help in this light: AutoControl::helps.
     static bool takesTurns(const Settings &s, int fps) { return s.hdr && !s.lowLatency && fps <= 250; }
-    struct Live { int exposure, gain, red, green, blue; float lift = 1, reserve = 1; int lines = 0, turn = kNoTurn; float light = 1, own = 1, redTimes = 1, blueTimes = 1; float total() const { return lift * reserve; } float asked() const { return (float)(exposure * gainOf(gain)); } };
+    struct Live { int exposure, gain, red, green, blue; float lift = 1, reserve = 1; int lines = 0, turn = kNoTurn; float light = 1, own = 1, redTimes = 1, blueTimes = 1; bool squeezed = false; float total() const { return lift * reserve; } float asked() const { return (float)(exposure * gainOf(gain)); } };
     // The sensor measures up to twice the light that is white at colour gain 128, and cuts off what is over that (measured 25 December).
     // So all three are turned down until green, half of the pixels, just reaches white. A red or blue whose register is under 64 ends
     // before white: from there it follows its green neighbours (followGreen), so what is blown out turns white and gets no fringe.
@@ -201,7 +212,7 @@ private:
     std::thread turnThread_;
     void readLoop();
     void controlLoop();
-    void stepAside();                  // moves the frames a little in time
+    void stepAside();                  // moves the frames a little in time; compressed ones also get smaller
     std::atomic<bool> crowded_{false};  // two frames broke close together: the reader asks for that
     uint64_t lastBroke_ = 0;            // the reader's: the last broken frame, 0: none
     uint64_t midFrame(uint64_t id);
@@ -225,7 +236,17 @@ private:
     HANDLE file_ = INVALID_HANDLE_VALUE;
     WINUSB_INTERFACE_HANDLE usb_ = nullptr;
     UCHAR bulkEp_ = 0;
-    int w_ = 640, h_ = 480, fps_ = 0;
+    int w_ = 640, h_ = 480, fps_ = 0, asked_ = 640;
+    bool narrow_ = false;
+    std::atomic<bool> squeezed_{false}, restart_{false};  // restart_: Settings::compress changed; the reader ends, and every program opens the camera anew
+    bool wantsSqueezed(const Settings &s) const { return (s.compress || (w_ == 640 && fps_ == kSqueezedOnly && asked_ != kNarrow)) && !whole && !darkCapture && evens; }
+    JpegIn jpeg_;
+    int jpegRows_ = 0;
+    uint8_t coarse_ = 4;     // what 0x4E is while the camera compresses
+    std::vector<uint8_t> jpegOut_;
+    uint8_t part_[kNarrow];  // of a narrow row, until the rest of it comes
+    int parts_ = 0;
+    std::vector<uint8_t> wide640_;
     ULONGLONG began_ = 0;  // when streaming started
     DWORD deadBy_ = 0;     // Windows error; WAIT_TIMEOUT: silent, ERROR_INVALID_DATA: no whole picture
 
@@ -255,13 +276,14 @@ private:
     // Dark frames for the streaming mode, and per-pixel offsets for the gain and white balance in use: built by the
     // reader thread when a frame starts with other values than last time, subtracted as the frame's bytes arrive.
     DarkMaps dark_;
-    DarkMaps flat_;  // without dark frames: the black level alone, no pattern
+    double darkCodes_ = 0;  // its patternCodes
+    DarkMaps flat_;  // without dark frames: the black level alone; its pattern is empty
     bool usual_ = false;  // dark_ is the pattern every PS3 Eye has (dark-default.h)
     int mostRed_ = 256, mostBlue_ = 256;  // followGreen's, of this frame
     uint32_t followed_ = 0;               // up to here
     bool darkLoaded_ = false, darkUse_ = false;
     struct DarkOff { std::vector<int16_t> off; uint64_t key = ~0ull; bool maps = false; EvenPixels even; } darkOff_[2];  // Q6, see darkOffsetsFor; maps: of dark_, not flat_
-    std::vector<int8_t> pixels_, pixelsBy_;  // see spreadPixels; empty: no calibration
+    std::vector<int8_t> pixelsBy_;  // see spreadPixels; empty: no calibration
     bool evenUse_ = false;                   // for this frame
     int darkNow_ = 0;  // two exposures in turn each have theirs
     std::atomic<bool> darkOn_{false};
@@ -275,7 +297,8 @@ private:
     // Hand-overs are index swaps. Frame ids count up from each frame start.
     std::vector<uint8_t> buf_[3];
     int building_ = 0, ready_ = -1, held_ = -1;
-    uint64_t buildId_ = 0, readyId_ = 0, takenId_ = 0, begunId_ = 0;
+    uint64_t buildId_ = 0, takenId_ = 0, begunId_ = 0;
+    std::atomic<uint64_t> readyId_{0};  // written with frameLock_ held; readLoop looks without
     BothKinds kinds_;  // with frameLock_ held
     uint64_t doubtful_ = 0;  // a frame whose exposure was written too close to its start to know if it got it: not shown, or it could flash
     bool suits(uint64_t id) const { return !turnsOn_ || (kinds_.suits(id) && id != doubtful_); }

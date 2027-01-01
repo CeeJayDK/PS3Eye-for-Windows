@@ -26,12 +26,12 @@
 #include "soundtest.h"
 #include "soundgraph.h"
 #include "tasks.h"
+#include "darkwindow.h"
 #include "theme.h"
 #include "app.h"
 #include "canvas.h"
 #include "names.h"
 #include "noisemap.h"
-#include <algorithm>
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 using namespace ps3eye;
@@ -40,7 +40,7 @@ namespace {
 
 enum {
     ID_SOUND_GRAPH = 1999, ID_PREVIEW_ON, ID_PICK, ID_FULL, ID_COPY, ID_STATUS, ID_MIC_VOL, ID_MIC_LESS, ID_MIC_MORE, ID_MIC_SOUND, ID_ABOUT, ID_MIC_LABEL, ID_INFO, ID_METERS, ID_MODE, ID_HIST, ID_HIST_TEXT, ID_DARK, ID_DARK_TEXT, ID_PIXELS, ID_MIC_EFFECT, ID_TEST_REC, ID_TEST_PLAY, ID_TEST_TEXT, ID_TEST_REMOVED, ID_GRAPH_SHOW, ID_GRAPH_LAST = ID_GRAPH_SHOW + SoundGraph::kLanes - 1, ID_CAMERA, ID_NOISE, ID_SLEEP, ID_SLEEP_TEXT, ID_MIC_FIX, ID_RENAME, ID_SHARPENING,
-    WM_APP_FRAME = WM_APP + 1, WM_APP_DARK, WM_APP_SLEEP, WM_APP_MIC, WM_APP_WHO, TIMER_MIC = 1, TIMER_CAMERAS,
+    WM_APP_FRAME = WM_APP + 1, WM_APP_DARK, WM_APP_SLEEP, WM_APP_MIC, WM_APP_WHO, TIMER_MIC = 1, TIMER_CAMERAS, TIMER_SCALE,
 };
 const wchar_t kTitle[] = L"PS3 Eye Camera";
 
@@ -52,7 +52,7 @@ std::wstring g_shownIs;  // cameraOn the shown port: a camera that moves to anot
 void renameShown();
 std::wstring shownCamera() { std::lock_guard<std::mutex> lk(g_camLock); return g_camId; }
 std::atomic<uint32_t> g_want{640 | 60 << 16};  // the preview's own mode from the mode menu: width | fps << 16
-std::atomic<int> g_cut{0};  // rows it leaves out at the top and at the bottom: 60 of 480 for 640 x 360, 40 for 640 x 400, as the driver's do (Processor::showRows)
+std::atomic<int> g_cut{0};  // rows it leaves out at the top and at the bottom: 60 of 480 for 640 x 360, 40 for 640 x 400, as the driver's do (Processor::showRows). Camera::kNarrow also loses 32 columns on either side
 // kShowRest: the dark frames less the bias frames. The Vary views: how much each pixel changes from frame to frame. From kShowBias on the
 // camera takes bias frames.
 enum { kShowPicture, kShowDark, kShowFlat, kShowVary, kShowBias, kShowRest, kShowBiasVary, kShowBiasNow };
@@ -86,7 +86,7 @@ int g_darkResult = kDarkDone;
 enum { kTakeDark, kTakeBias, kTakePixels };
 std::atomic<int> g_darkKind{kTakeDark};  // dark frames, bias frames, or the pixels on a dim white screen
 
-void darkLoop(std::wstring id, int width, int fps, bool all) {
+void darkLoop(std::wstring id, DarkModes modes) {
     Camera cam;
     for (const ULONGLONG until = GetTickCount64() + 3000; !cam.isOpen() && !g_darkStop && GetTickCount64() < until; Sleep(50))  // the preview lets go of it
         for (const auto &p : listDevices()) if (cameraId(p) == id) cam.open(p);
@@ -97,11 +97,18 @@ void darkLoop(std::wstring id, int width, int fps, bool all) {
             PostMessageW(g_main, WM_APP_DARK, d.percent | d.mode << 8 | d.modes << 16, MAKELPARAM(d.width, d.fps));
             return !g_darkStop;
         };
-        r = g_darkKind == kTakePixels ? capturePixels(cam, tell) : captureDark(cam, width, fps, all, tell, g_darkKind == kTakeBias);
+        r = g_darkKind == kTakePixels ? capturePixels(cam, tell) : captureDark(cam, modes, tell, g_darkKind == kTakeBias);
     }
     cam.close();
     { std::lock_guard<std::mutex> lk(g_camLock); g_darkId.clear(); }
     PostMessageW(g_main, WM_APP_DARK, (WPARAM)-1, r);
+}
+
+// A mode by what it really gives: "3" is 3.6 frames a second.
+std::wstring modeName(int w, int h, int fps) {
+    wchar_t t[64];
+    swprintf_s(t, L"%d \u00d7 %d at %g fps", w, h, round(Camera::exactRate(w, fps) * 10) / 10);
+    return t;
 }
 
 // ---- Sleep on USB while nothing uses a camera, to save power; its blue light stays on. For all cameras; driver/usb-sleep.ps1 sets it up.
@@ -114,7 +121,10 @@ DWORD runAsAdmin(const wchar_t *script, const std::wstring &more) {
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     *wcsrchr(exe, L'\\') = 0;
     const std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + std::wstring(exe) + L"\\driver\\" + script + L"\"" + more;
-    SHELLEXECUTEINFOW x = {sizeof x, SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI, g_main, L"runas", L"powershell.exe", args.c_str(), nullptr, SW_HIDE};
+    wchar_t ps[MAX_PATH];  // by its full path: never one that lies somewhere else
+    GetSystemDirectoryW(ps, MAX_PATH);
+    wcscat_s(ps, L"\\WindowsPowerShell\\v1.0\\powershell.exe");
+    SHELLEXECUTEINFOW x = {sizeof x, SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI, g_main, L"runas", ps, args.c_str(), nullptr, SW_HIDE};
     DWORD code = 1;
     if (!ShellExecuteExW(&x)) code = GetLastError() == ERROR_CANCELLED ? 2 : 1;
     else if (x.hProcess) WaitForSingleObject(x.hProcess, INFINITE), GetExitCodeProcess(x.hProcess, &code), CloseHandle(x.hProcess);
@@ -181,12 +191,11 @@ void whoLoop() {
     PostMessageW(g_main, WM_APP_WHO, 0, 0);
 }
 
-void startDark(const std::wstring &id, bool all, int kind) {
+void startDark(const std::wstring &id, const DarkModes &modes, int kind) {
     if (g_darkThread.joinable()) g_darkThread.join();  // the last one, long done
     g_darkStop = false, g_darkKind = kind, g_darkAt = {}, g_darkLast.clear();
     { std::lock_guard<std::mutex> lk(g_camLock); g_darkId = g_darkRunId = id; }
-    const uint32_t want = g_want;
-    g_darkThread = std::thread(darkLoop, id, want & 0xFFFF, want >> 16, all);
+    g_darkThread = std::thread(darkLoop, id, modes);
 }
 
 // Bias frames by itself, for the modes of the shown camera that have neither those nor dark frames. Once per camera while the app
@@ -196,9 +205,11 @@ void biasIfNone() {
     const std::wstring id = shownCamera();
     bool sure;
     const std::wstring camera = cameraOn(id, &sure);
-    if (id.empty() || !sure || g_fixBusy || !capturing().empty() || std::count(tried.begin(), tried.end(), camera) || !biasWanted(camera)) return;
+    if (id.empty() || !sure || g_fixBusy || !capturing().empty() || std::count(tried.begin(), tried.end(), camera)) return;
+    const DarkModes modes = biasModes(camera);
+    if (modes.empty()) return;
     tried.push_back(camera);
-    startDark(id, true, kTakeBias);
+    startDark(id, modes, kTakeBias);
 }
 
 // The dark frame lines: first the camera shown, then news of another one. Its settings are locked during its capture.
@@ -221,8 +232,8 @@ void showDark() {
     else if (here && g_darkKind == kTakeBias) swprintf_s(t, L"%s: learning its stripes and specks by itself, %d %%. The lens can stay open; it takes up to three minutes, once.", name.c_str(), g_darkAt.percent);
     else if (here && !g_darkAt.modes) swprintf_s(t, L"%s: starting...", name.c_str());
     else if (here && px) swprintf_s(t, L"%s: capturing flat frames, %d %%. Leave it on the screen, and keep the screen on.", name.c_str(), g_darkAt.percent);
-    else if (here) swprintf_s(t, L"%s: %d %%, mode %d of %d (%d \u00d7 %d at %d fps). Settings are locked until it is done.", name.c_str(), g_darkAt.percent,
-                              g_darkAt.mode, g_darkAt.modes, g_darkAt.width, g_darkAt.width * 3 / 4, g_darkAt.fps);
+    else if (here) swprintf_s(t, L"%s: %d %%, mode %d of %d (%s). Settings are locked until it is done.", name.c_str(), g_darkAt.percent,
+                              g_darkAt.mode, g_darkAt.modes, modeName(g_darkAt.width, g_darkAt.width * 3 / 4, g_darkAt.fps).c_str());
     else if (bad) swprintf_s(t, L"%s: %s", name.c_str(), why);
     else if (n) swprintf_s(t, L"%s: saved for %d modes%s", name.c_str(), n, g_darkLast == shown && g_darkResult == kDarkStopped ? L" (stopped)" : L"");
     else if (b) swprintf_s(t, L"%s: none captured yet. Until then bias frames, which the app took by itself for %d modes, take a part away", name.c_str(), b);
@@ -295,7 +306,7 @@ bool sampleAt(const std::vector<uint8_t> &bgr, int w, int h, int x, int y, doubl
         }
     if (!n) return false;
     for (int c = 0; c < 3; c++) rgb[c] = sum[c] / n;
-    return clipped * 10 < n * 3 && rgb[1] > 8;
+    return clipped * 10 < n * 3 && rgb[1] > 8 && rgb[0] > 1 && rgb[2] > 1;  // neutralStep divides by them
 }
 
 // One correction round: the sensor gains move so the spot's red and blue meet its green.
@@ -373,6 +384,7 @@ void videoLoop() {
         if (plain) v.warmth = v.tint = 0;
         proc.set(v);
     };
+    tidyDark();
     std::vector<uint8_t> raw, bgr;
     std::wstring app, shown, camera;  // shown: the port; camera: cameraOn that, whose settings these are
     int showing = kShowPicture, biasGain = 0, usedLines = 0;  // usedLines: the exposure before the bias frames
@@ -387,13 +399,13 @@ void videoLoop() {
         if (of != darkOf && (darkOf = of, !loadDark(camera, w, fps, dark))) dark = DarkMaps();
         return !dark.fixed.empty() && !dark.bias;
     };
-    std::vector<int8_t> flats, flatsBy;
+    std::vector<int8_t> flatsBy;
     std::wstring flatsOf;
     auto loadFlatsOf = [&](int w) {  // false: none saved
         const std::wstring camera = cameraOn(shown), of = camera + L"/" + std::to_wstring(w) + L"/" + std::to_wstring(GetTickCount64() / 2000);  // now and then again: new ones may have been captured
         if (of != flatsOf) {
             flatsOf = of, flatsBy.clear();
-            if (loadPixels(camera, flats)) spreadPixels(flats, w, flatsBy);
+            if (std::vector<int8_t> flats; loadPixels(camera, flats)) spreadPixels(flats, w, flatsBy);
         }
         return !flatsBy.empty();
     };
@@ -479,10 +491,11 @@ void videoLoop() {
             }
         }
         const uint32_t want = g_want;
-        const int wantW = want & 0xFFFF, wantFps = want >> 16;
-        if (cam.isOpen() && (cam.width() != wantW || cam.whole != wantsWhole() || cam.fps() != Camera::rateFor(wantW, wantFps)))
+        const int wantW = want & 0xFFFF, wantFps = wantsWhole() ? std::min((int)(want >> 16), wantW == 320 ? 375 : 135) : want >> 16;  // the whole sensor is never compressed
+        if (cam.isOpen() && (cam.askedWidth() != wantW || cam.whole != wantsWhole() || cam.fps() != Camera::rateFor(wantW, wantFps)))
             if (tasks.begin(&cam, proc, cam.camera(), wantW, wantFps), cam.whole = wantsWhole(); !cam.start(wantW, wantFps)) cam.close();  // another mode picked in the menu
         int w, h, fps = 0;
+        bool narrow = cam.isOpen() && cam.askedWidth() == Camera::kNarrow;
         Camera::Live live = {}, *lv = nullptr;
         uint64_t id = 0;
         if (cam.isOpen()) {
@@ -506,7 +519,7 @@ void videoLoop() {
             if (showing < kShowBias) tasks.frame(f, w, h, fps, &cam);  // automatic exposure and white balance
             if (showing == kShowPicture) setStatus(sharpening() ? sharpeningText() : L"Showing the camera. Other apps can't use it while this preview runs.");
         } else if (shared && reader.read(raw, w, h, fps, app, live, 200)) {
-            lastShared = GetTickCount64(), id = reader.id();
+            lastShared = GetTickCount64(), id = reader.id(), narrow = reader.narrow();
             if (live.green > 0) lv = &live;  // the streaming app's values
             showing = g_show < kShowBias ? g_show.load() : kShowPicture;
             if (g_show >= kShowBias) setStatus(L"Bias frames need the camera to themselves: close " + app + L" first");
@@ -522,9 +535,13 @@ void videoLoop() {
             if (const bool stuck = cam.soundStuck(); g_micStuck.exchange(stuck) != stuck) PostMessageW(g_main, WM_APP_MIC, 0, 0);
         }
         proc.setLight(AutoControl::bandPeriod(s, w, fps), w == 320 ? 278 : 510, fps);  // per frame: the source's mode may change
-        proc.setLift(live.total()), proc.setExposure(live.lines, live.turn, live.light, live.own, live.redTimes, live.blueTimes, live.asked());
+        follow(proc, live);
         if (plain != (g_pickRounds > 0)) plain = !plain, look();
         bgr.resize((size_t)w * h * 3);
+        if (showing == kShowPicture && !(biasOf + darkOf + flatsOf).empty()) {  // the pattern views are closed: up to 10 MB
+            bias = Bias(), dark = DarkMaps(), biasOf = darkOf = flatsOf = L"";
+            rest = std::vector<float>(), off = std::vector<int16_t>(), flatsBy = std::vector<int8_t>();
+        }
         wchar_t words[240];
         double amp = 1;
         if (showing >= kShowVary) {
@@ -621,11 +638,12 @@ void videoLoop() {
         {
             // Only what is shown is cut: automatic exposure, the histogram and the pattern views go by the whole picture.
             const int cut = cam.isOpen() && h == 480 && showing == kShowPicture ? g_cut.load() : 0;
+            const int side = narrow && showing == kShowPicture ? (w - Camera::kNarrow) / 2 : 0, cols = w - 2 * side;  // another app's too
             std::lock_guard<std::mutex> lk(g_pic.lock);
-            g_pic.bgrx.resize((size_t)w * (h - 2 * cut));
-            const uint8_t *p = bgr.data() + (size_t)cut * w * 3;
-            for (size_t i = 0; i < g_pic.bgrx.size(); i++, p += 3) g_pic.bgrx[i] = p[0] | p[1] << 8 | p[2] << 16 | 0xFF000000u;
-            g_pic.w = w, g_pic.h = h - 2 * cut, g_pic.cut = cut;
+            g_pic.bgrx.resize((size_t)cols * (h - 2 * cut));
+            const uint8_t *p = bgr.data() + ((size_t)cut * w + side) * 3;
+            for (size_t i = 0; i < g_pic.bgrx.size(); i++, p += (i + 1) % cols ? 3 : 3 + side * 6) g_pic.bgrx[i] = p[0] | p[1] << 8 | p[2] << 16 | 0xFF000000u;
+            g_pic.w = cols, g_pic.h = h - 2 * cut, g_pic.cut = cut;
             g_pic.haveLive = lv != nullptr, g_pic.stacked = proc.stacked(), g_pic.strength = proc.strength();
             proc.levels(g_pic.black, g_pic.white);
             if (lv) g_pic.live = *lv;
@@ -642,6 +660,10 @@ void videoLoop() {
 
 // ---- The preview view, letterboxed: drawn by drawLoop.
 bool g_full;
+UINT g_dpi;                      // of the display when the window was made
+bool g_again = false, g_max;     // start again at the end: where the window was, and its tab
+RECT g_spot;
+int g_tab;
 WINDOWPLACEMENT g_place = {sizeof g_place};
 
 D2D1_RECT_F pictureRect(float cw, float ch, int w, int h) {
@@ -724,7 +746,7 @@ LRESULT CALLBACK viewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         D2D1_RECT_F r = pictureRect((float)rc.right, (float)rc.bottom, w, h);
         float x = (GET_X_LPARAM(lp) - r.left) / (r.right - r.left) * w, y = (GET_Y_LPARAM(lp) - r.top) / (r.bottom - r.top) * h;
         if (w && x >= 0 && y >= 0 && x < w && y < h) {
-            g_pickX = (int)x, g_pickY = (int)y + cut, g_pickRounds = 5;
+            g_pickX = (int)x + (w == Camera::kNarrow ? 32 : 0), g_pickY = (int)y + cut, g_pickRounds = 5;
             setStatus(L"Setting white balance...");
         }
         stopPicking();
@@ -855,7 +877,9 @@ IDWriteTextFormat *graphFont(IDWriteFactory *write, float &row) {
 
 void drawLoop() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);  // little work, but on time
-    Canvas picture, sound;
+    Card card;
+    Canvas picture(card), sound(card);
+    bool was = g_graphOn, freed = false;
     ID2D1Bitmap *bmp = nullptr;
     IDWriteFactory *write = nullptr;
     IDWriteTextFormat *font = nullptr;
@@ -866,6 +890,12 @@ void drawLoop() {
         const bool graph = g_graphOn;
         HWND hwnd = graph ? g_soundView : g_view;
         Canvas &c = graph ? sound : picture;
+        // What isn't on screen gives its memory back: 20 to 60 MB, most of it the graphics card's. Making it again takes a few ms.
+        if (const bool away = IsIconic(g_main); graph != was || (away && !freed)) {
+            if (away || graph) { if (bmp) bmp->Release(), bmp = nullptr; picture.drop(); }
+            if (away || !graph) g_graph.lost(), sound.drop();
+            was = graph, freed = away, card.tidy();
+        } else freed = away;
         if (!graph && WaitForSingleObject(g_redraw, 100) != WAIT_OBJECT_0) continue;
         if (!IsWindowVisible(hwnd) || IsIconic(g_main)) { Sleep(50); continue; }
         if (!c.ready(hwnd)) { Sleep(50), SetEvent(g_redraw); continue; }
@@ -1043,46 +1073,28 @@ INT_PTR CALLBACK panelProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
             if (!capturing().empty()) { g_darkStop = true; return TRUE; }  // Stop
             const std::wstring id = shownCamera();
             if (id.empty()) return TRUE;
-            wchar_t one[80];
-            const std::wstring title = L"Cover the lens of " + cameraName(id);
             const uint32_t want = g_want;
-            swprintf_s(one, L"This mode: %d \u00d7 %d at %d fps\nAbout half a minute", want & 0xFFFF, (want & 0xFFFF) * 3 / 4, want >> 16);
-            const TASKDIALOG_BUTTON choice[] = {{1001, one}, {1002, L"Every mode, this one first\nAbout eight minutes"}};
-            TASKDIALOGCONFIG c = {sizeof c};
-            c.hwndParent = dlg, c.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
-            c.dwCommonButtons = TDCBF_CANCEL_BUTTON;
-            c.pszWindowTitle = L"Capture dark frames", c.pszMainInstruction = title.c_str();
-            c.pszContent = L"No light may get in: for example a cap of foil under a cloth. Meanwhile its settings are locked and apps can't use it. Other cameras work as usual.";
-            c.cButtons = 2, c.pButtons = choice;
-            int hit = 0;
-            if (FAILED(TaskDialogIndirect(&c, &hit, nullptr, nullptr)) || hit < 1001) return TRUE;
-            startDark(id, hit == 1002, kTakeDark);
-            showDark();
+            const DarkModes modes = chooseDark(dlg, cameraOn(id), cameraName(id), want & 0xFFFF, want >> 16);
+            if (!modes.empty() && capturing().empty()) startDark(id, modes, kTakeDark), showDark();
             return TRUE;
         }
         if (LOWORD(wp) == ID_PIXELS && capturing().empty()) {
             const std::wstring id = shownCamera();
             if (id.empty()) return TRUE;
             const std::wstring title = L"Lay the lens of " + cameraName(id) + L" flat on a white phone screen";
-            const TASKDIALOG_BUTTON go = {1001, L"Start"};
-            TASKDIALOGCONFIG c = {sizeof c};
-            c.hwndParent = dlg, c.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
-            c.dwCommonButtons = TDCBF_CANCEL_BUTTON;
-            c.pszWindowTitle = L"Capture flat frames", c.pszMainInstruction = title.c_str();
-            c.pszContent = L"Flat frames are pictures of something evenly lit. They show how unevenly the pixels see dim light: grain that stays in the same place. It is taken away from then on.\n\n"
+            if (theme::ask(dlg, L"Capture flat frames", title.c_str(),
+                           L"Flat frames are pictures of something evenly lit. They show how unevenly the pixels see dim light: grain that stays in the same place. It is taken away from then on.\n\n"
                            L"1. Show a white picture on the phone, full screen, at the lowest brightness. Turn off automatic brightness, and let the screen stay on for two minutes or more.\n"
                            L"2. Lay the lens on the middle of it and cover both with a cloth.\n\n"
-                           L"It takes about a minute, once for each camera, and covers every mode. Take dark frames first, if you haven't.";
-            c.cButtons = 1, c.pButtons = &go;
-            int hit = 0;
-            if (SUCCEEDED(TaskDialogIndirect(&c, &hit, nullptr, nullptr)) && hit == 1001) startDark(id, false, kTakePixels), showDark();
+                           L"It takes about a minute, once for each camera, and covers every mode. Take dark frames first, if you haven't.", L"&Start") && capturing().empty())
+                startDark(id, {}, kTakePixels), showDark();
             return TRUE;
         }
         if (LOWORD(wp) == ID_MIC_FIX && !g_fixBusy) {
             const bool setUp = kEffects && g_mic.found && !g_micStuck;  // it works, only our clean-up isn't on it
-            if (MessageBoxW(g_main, setUp ? L"This sets up the clean-up and the name of this microphone. All sound stops for a moment, and Windows will ask for administrator rights."
+            if (!theme::ask(g_main, kTitle, setUp ? L"Set up this microphone?" : L"Repair the microphone?", setUp ? L"This sets up the clean-up and the name of this microphone. All sound stops for a moment, and Windows will ask for administrator rights."
                                           : L"This switches the PS3 Eyes with a stuck microphone off and on, as unplugging them would, and sets up the clean-up if Windows didn't know one of them yet; all sound stops for a moment then. Close other apps that use them first. Windows will ask for administrator rights.",
-                            kTitle, MB_OKCANCEL | MB_ICONQUESTION) != IDOK || !capturing().empty()) return TRUE;
+                            setUp ? L"&Set up" : L"&Repair") || !capturing().empty()) return TRUE;
             if (g_fixThread.joinable()) g_fixThread.join();
             g_fixBusy = true, g_fixFailed = 0;
             { std::lock_guard<std::mutex> lk(g_camLock); g_darkId = g_camId; }  // the preview lets go of it
@@ -1094,11 +1106,9 @@ INT_PTR CALLBACK panelProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) == ID_RENAME) { renameShown(); return TRUE; }
         if (LOWORD(wp) == ID_SLEEP && !g_sleepBusy) {
             const bool on = SendMessageW(g_sleep, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            if (MessageBoxW(g_main, on ? L"Windows will ask for administrator rights. Afterwards, unplug all PS3 Eyes and plug them in again.\n\n"
-                                         L"It also switches on \"USB selective suspend\" in the power plan in use, which lets other USB devices sleep too if they can. Unticking this puts everything back.\n\n"
-                                         L"Let the cameras sleep?"
-                                       : L"Windows will ask for administrator rights. Afterwards, unplug all PS3 Eyes and plug them in again.\n\nKeep the cameras awake?",
-                            kTitle, MB_OKCANCEL | MB_ICONQUESTION) != IDOK) { showSleep(); return TRUE; }
+            if (!theme::ask(g_main, kTitle, on ? L"Let the cameras sleep?" : L"Keep the cameras awake?", on ? L"Windows will ask for administrator rights. Afterwards, unplug all PS3 Eyes and plug them in again.\n\n"
+                                         L"It also switches on \"USB selective suspend\" in the power plan in use, which lets other USB devices sleep too if they can. Unticking this puts everything back."
+                                       : L"Windows will ask for administrator rights. Afterwards, unplug all PS3 Eyes and plug them in again.")) { showSleep(); return TRUE; }
             g_sleepBusy = true;
             g_sleepThread = std::thread(sleepLoop, on);
             showSleep(0);
@@ -1107,7 +1117,7 @@ INT_PTR CALLBACK panelProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) == ID_TEST_REC) {
             LPWSTR id = nullptr;
             if (g_test.state() == SoundTest::kRecording) g_test.finishRecording();
-            else if (g_mic.dev && SUCCEEDED(g_mic.dev->GetId(&id))) g_test.record(id, g_shownIs), CoTaskMemFree(id);
+            else if (g_mic.dev && SUCCEEDED(g_mic.dev->GetId(&id))) g_test.record(id, g_shownIs, shownCamera()), CoTaskMemFree(id);
             showTest();
             return TRUE;
         }
@@ -1174,10 +1184,10 @@ void showInfo() {
     const double frameMs = 1000.0 / (std::max)(fps, 1), expMs = fmin(frameMs, l.exposure * frameMs / (w == 320 ? 278 : 510));  // a frame at most
     const double picture = fps > 0 && have && l.exposure > 0 ? expMs / 2 + frameMs / 2 + 0.2 : 0;
     const double sound = g_mic.late > 0 ? g_mic.late + (s.micClean && micEffectOn() ? MicClean::delayOf(s.micNoise, true) * 1000.0 / MicClean::kRate : 0) : 0;
-    wchar_t t[200] = L"", old[160];
+    wchar_t t[400] = L"", old[160];
     int n = 0;
     auto say = [&](const wchar_t *f, auto... v) { n += swprintf_s(t + n, _countof(t) - n, f, v...); };
-    if (fps > 0 && !src.empty()) say(L"%s: %d \u00d7 %d at %d fps   ", src.c_str(), w, h, fps);
+    if (fps > 0 && !src.empty()) say(L"%s: %s   ", src.c_str(), modeName(w, h, fps).c_str());
     if (picture || sound) say(L"Delay: ");
     if (picture) say(L"picture %.0f ms", picture);
     if (sound) say(picture ? L", sound %.0f ms" : L"sound %.0f ms", sound);
@@ -1339,6 +1349,7 @@ void listCameras(bool look) {
     std::vector<std::wstring> now = all;
     now.insert(now.end(), is.begin(), is.end());
     for (const auto &c : is) now.push_back(givenName(c));
+    if (allSure) for (const auto &c : is) listCamera(c);
     EnableWindow(g_rename, allSure && !all.empty());
     if (now == before && !shownCamera().empty()) return;
     before = now;
@@ -1435,19 +1446,17 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_pick = g_panel.add(g_panelDlg, Panel::kWhiteTab, L"BUTTON", L"Pick a white spot", BS_PUSHBUTTON | WS_TABSTOP,
                              60, Panel::kWbBottom, 100, 14, ID_PICK);  // with the white balance controls
         g_mode = make(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, ID_MODE);  // the preview's own mode
-        for (SIZE z : {SIZE{640, 480}, SIZE{640, 400}, SIZE{640, 360}, SIZE{320, 240}})
+        for (SIZE z : {SIZE{640, 480}, SIZE{640, 400}, SIZE{640, 360}, SIZE{Camera::kNarrow, 432}, SIZE{Camera::kNarrow, 324}, SIZE{320, 240}})
             for (int f : Camera::rates(z.cx)) {
-                const int cut = z.cx == 640 ? (480 - z.cy) / 2 : 0;
-                if (cut && (f < 30 || f == 33 || f == 40)) continue;  // not in the driver's list either
-                wchar_t t[64];
-                swprintf_s(t, L"%d \u00d7 %d at %d fps", z.cx, z.cy, f);
-                int i = (int)SendMessageW(g_mode, CB_ADDSTRING, 0, (LPARAM)t);
-                SendMessageW(g_mode, CB_SETITEMDATA, i, MAKELPARAM(z.cx | cut << 10, f));
+                const int cut = z.cx == 320 ? 0 : (480 - z.cy) / 2;
+                if (cut && (f < 30 || f == 33 || f == 40 || f == 135)) continue;  // not in the driver's list either
+                int i = (int)SendMessageW(g_mode, CB_ADDSTRING, 0, (LPARAM)modeName(z.cx, z.cy, f).c_str());
+                SendMessageW(g_mode, CB_SETITEMDATA, i, MAKELPARAM(z.cx | cut / 2 << 10, f));
                 if (z.cy == 480 && f == 60) SendMessageW(g_mode, CB_SETCURSEL, i, 0);
             }
         g_camera = make(WC_TABCONTROLW, L"", TCS_FIXEDWIDTH | TCS_TOOLTIPS | TCS_FOCUSNEVER | WS_CLIPCHILDREN | WS_TABSTOP, ID_CAMERA);
         TabCtrl_SetItemSize(g_camera, dlu(58), dlu(15));
-        theme::barTabs(g_camera, dlu(58));
+        theme::barTabs(g_camera, dlu(58)), theme::tipLook(TabCtrl_GetToolTips(g_camera));
         g_dark = g_panel.add(g_panelDlg, Panel::kProcessingTab, L"BUTTON", L"Capture dark frames...", BS_PUSHBUTTON | WS_TABSTOP,
                              7, Panel::kDarkBottom, 90, 14, ID_DARK);
         g_pixels = g_panel.add(g_panelDlg, Panel::kProcessingTab, L"BUTTON", L"Capture flat frames...", BS_PUSHBUTTON | WS_TABSTOP,
@@ -1465,15 +1474,15 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                    L"Only what LumaSharpen adds, to find its best Strength and Limit: grey is no change, brighter and darker is what is added and taken away, 4 times as strong as in the picture. Only in this window.");
         showDark();
         for (int i : {0, 1}) {  // the histogram beside the settings that it is for; the Picture tab has it behind the curve
-            const int tab = i ? Panel::kWhiteTab : Panel::kCameraTab, tall = i ? 90 : 77;
+            const int tab = i ? Panel::kWhiteTab : Panel::kCameraTab, tall = i ? 90 : 68;
             g_hist[i] = g_panel.add(g_panelDlg, tab, L"STATIC", L"", SS_OWNERDRAW, g_panel.second(tab).x + 7, g_panel.second(tab).y + 2, 225, tall, ID_HIST);
             g_histText[i] = g_panel.add(g_panelDlg, tab, L"STATIC", L"", SS_LEFT, g_panel.second(tab).x + 7, g_panel.second(tab).y + tall + 6, 225, 20, ID_HIST_TEXT);
         }
         const POINT cam = g_panel.second(Panel::kCameraTab);
-        g_sleep = g_panel.add(g_panelDlg, Panel::kCameraTab, L"BUTTON", L"Let the cameras sleep while no app uses them", BS_AUTOCHECKBOX | WS_TABSTOP, cam.x + 7, cam.y + 104, 225, 12, ID_SLEEP);
-        g_sleepText = g_panel.add(g_panelDlg, Panel::kCameraTab, L"STATIC", L"", SS_LEFT, cam.x + 18, cam.y + 117, 214, 20, ID_SLEEP_TEXT);
+        g_sleep = g_panel.add(g_panelDlg, Panel::kCameraTab, L"BUTTON", L"Let the cameras sleep while no app uses them", BS_AUTOCHECKBOX | WS_TABSTOP, cam.x + 7, cam.y + 95, 225, 12, ID_SLEEP);
+        g_sleepText = g_panel.add(g_panelDlg, Panel::kCameraTab, L"STATIC", L"", SS_LEFT, cam.x + 18, cam.y + 108, 214, 20, ID_SLEEP_TEXT);
         theme::tip(g_sleep, L"Saves some power. The camera falls asleep after some seconds and wakes when an app opens it. Windows asks for administrator rights; then unplug the cameras and plug them in again.");
-        g_rename = g_panel.add(g_panelDlg, Panel::kCameraTab, L"BUTTON", L"Rename this camera...", BS_PUSHBUTTON | WS_TABSTOP, 71, cam.y + 139, 90, 14, ID_RENAME);  // beside Defaults
+        g_rename = g_panel.add(g_panelDlg, Panel::kCameraTab, L"BUTTON", L"Rename this camera...", BS_PUSHBUTTON | WS_TABSTOP, 71, Panel::kStackedHeight - 22, 90, 14, ID_RENAME);  // beside Defaults
         EnableWindow(g_rename, FALSE);
         // Sound tab: under the clean-up controls whether it works here; then a meter per channel, and the level.
         const int sound = Panel::kSoundTab, top = g_panel.second(sound).y, col = g_panel.second(sound).x;
@@ -1498,7 +1507,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(g_panel.add(g_panelDlg, sound, L"BUTTON", shows[i].name, BS_AUTOCHECKBOX | WS_TABSTOP, col + shows[i].x, top + 124, shows[i].w, 12, ID_GRAPH_SHOW + i), BM_SETCHECK, BST_CHECKED, 0);
         int aboutTab = g_panel.addTab(L"About");
         g_panel.add(g_panelDlg, aboutTab, L"SysLink",
-                    L"PS3 Eye Camera " APP_VERSION_TEXT L" by CeeJay.dk (<a href=\"https://ceejay.dk\">ceejay.dk</a>)\nNew versions: <a href=\"https://github.com/CeeJayDK/PS3Eye-for-Windows/releases\">github.com/CeeJayDK/PS3Eye-for-Windows</a>"
+                    L"PS3 Eye Camera " APP_VERSION_TEXT L" by CeeJay.dk (<a href=\"https://ceejay.dk\">ceejay.dk</a>)\n<a href=\"https://github.com/CeeJayDK/PS3Eye-for-Windows/releases\">New versions</a> and <a href=\"https://github.com/CeeJayDK/PS3Eye-for-Windows\">source code</a> are on GitHub."
+                    L"\nFound a bug, or have an idea? <a href=\"https://github.com/CeeJayDK/PS3Eye-for-Windows/issues\">Tell me about it on GitHub</a>."
                     L"\n\nTHE BEST PICTURE AND SOUND\nRest the mouse on any setting to read what it does."
                     L"\n\nCamera: turn on Automatic exposure and gain, Keep detail in the brightest parts and Two exposures in turn. Set Light flicker to Automatic and leave the two options under it on."
                     L"\n\nWhite balance: Automatic."
@@ -1541,6 +1551,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DPICHANGED: {
         RECT *r = (RECT *)lp;
         SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetTimer(hwnd, TIMER_SCALE, 500, nullptr);
         return 0;
     }
     case WM_APP_DARK:
@@ -1571,6 +1582,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp == TIMER_CAMERAS) KillTimer(hwnd, TIMER_CAMERAS), listCameras(true);
+        // Another display scaling: everything in the window has its size from the start, so the app starts again, once nothing goes on in it.
+        if (wp == TIMER_SCALE && GetAsyncKeyState(VK_LBUTTON) >= 0 && !g_full && IsWindowEnabled(hwnd) && capturing().empty() && !g_fixBusy && !g_sleepBusy && g_test.state() == SoundTest::kIdle)
+            KillTimer(hwnd, TIMER_SCALE), g_again = GetDpiForWindow(hwnd) != g_dpi, g_again && (GetWindowRect(hwnd, &g_spot), g_max = IsZoomed(hwnd), g_tab = g_panel.tab(), DestroyWindow(hwnd));
         if (wp == TIMER_MIC && (!g_full || g_graphOn)) {
             showSound();
             for (int c = 0; c < g_mic.channels; c++) g_mic.peak[c] *= 0.85f;  // meters fall back slowly
@@ -1595,7 +1609,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_MODE:
             if (HIWORD(wp) == CBN_SELCHANGE) {
                 LPARAM d = SendMessageW(g_mode, CB_GETITEMDATA, SendMessageW(g_mode, CB_GETCURSEL, 0, 0), 0);
-                g_cut = LOWORD(d) >> 10, g_want = (uint32_t)(LOWORD(d) & 1023) | (uint32_t)HIWORD(d) << 16;
+                g_cut = (LOWORD(d) >> 10) * 2, g_want = (uint32_t)(LOWORD(d) & 1023) | (uint32_t)HIWORD(d) << 16;
             }
             break;
         }
@@ -1671,8 +1685,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int show) {
     WNDCLASSEXW wc = {sizeof wc, 0, mainProc, 0, 0, inst, big, LoadCursor(nullptr, IDC_ARROW), (HBRUSH)(COLOR_BTNFACE + 1), nullptr,
                       L"PS3EyeCameraApp", smallIcon};
     RegisterClassExW(&wc);
-    HWND hwnd = CreateWindowExW(0, L"PS3EyeCameraApp", kTitle, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-                                1200, 760, nullptr, nullptr, inst, nullptr);
+    int at[4] = {CW_USEDEFAULT, CW_USEDEFAULT, 1200, 760};
+    // Started by itself (TIMER_SCALE): made on the display where it was, so that it has that one's size from the start.
+    const bool again = swscanf_s(args, L"/at %d %d %d %d %d", at, at + 1, at + 2, at + 3, &g_tab) == 5;
+    HWND hwnd = CreateWindowExW(0, L"PS3EyeCameraApp", kTitle, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, at[0], at[1], at[2], at[3], nullptr, nullptr, inst, nullptr);
+    g_dpi = GetDpiForWindow(hwnd);
+    if (again) TabCtrl_SetCurFocus(FindWindowExW(g_panelDlg, nullptr, WC_TABCONTROLW, nullptr), g_tab);
     std::thread video(videoLoop);
     g_video = video.native_handle();
     std::thread draw(drawLoop);
@@ -1704,5 +1722,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int show) {
     closeMic();
     CoUninitialize();
     CloseHandle(once);
+    if (g_again) {
+        wchar_t exe[MAX_PATH], line[MAX_PATH + 100];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        swprintf_s(line, L"\"%s\" /at %ld %ld %ld %ld %d", exe, g_spot.left, g_spot.top, g_spot.right - g_spot.left, g_spot.bottom - g_spot.top, g_tab);
+        STARTUPINFOW si = {sizeof si};
+        si.dwFlags = STARTF_USESHOWWINDOW, si.wShowWindow = g_max ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+        PROCESS_INFORMATION pi;
+        if (CreateProcessW(exe, line, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) CloseHandle(pi.hThread), CloseHandle(pi.hProcess);
+    }
     return 0;
 }

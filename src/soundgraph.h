@@ -22,8 +22,9 @@ public:
     enum Lane { kRaw, kClean, kRemoved, kLanes };
 
     SoundGraph() {
-        for (Trace &t : t_) t.in.assign(N, 0), t.px.assign((size_t)kAll * B, colour(-200)), t.db.assign(kAll, kNone);
+        for (Trace &t : t_) t.in.assign(N, 0), t.px.assign((size_t)kAll * B, 0), t.db.assign(kAll, kNone);
         for (int i = 0; i < N; i++) win_[i] = (float)(0.5 - 0.5 * cos(kTurn * i / N));
+        for (int i = 0; i < 256; i++) colours_[i] = colour(-105 + i / 255.0 * 80);
         for (int i = 0; i < N / 2; i++) tw_[i] = std::polar(1.0f, (float)(-kTurn * i / N));
     }
 
@@ -51,7 +52,7 @@ public:
                         f[i + k] = a + b, f[i + k + len / 2] = a - b;
                     }
             t.db.push_back((float)(10 * log10(sum)));
-            for (int k = 0; k < B; k++) t.px[(size_t)(B - 1 - k) * kAll + (t.count + c) % kAll] = colour(20 * log10(std::abs(f[k]) / (N / 4) + 1e-9));
+            for (int k = 0; k < B; k++) t.px[(size_t)(B - 1 - k) * kAll + (t.count + c) % kAll] = (uint8_t)((std::min)((std::max)((20 * log10(std::abs(f[k]) / (N / 4) + 1e-9) + 105) / 80, 0.0), 1.0) * 255 + 0.5);
         }
         t.in.erase(t.in.begin(), t.in.begin() + n * H);
         t.count += n, t.fresh = (std::min)(t.fresh + n, kAll);
@@ -80,7 +81,7 @@ public:
     }
     // The frequency (Hz) that is strongest in the newest column.
     int strongest(Lane lane) const {
-        auto light = [&](int k) { const uint32_t p = t_[lane].px[(size_t)(B - 1 - k) * kAll + (t_[lane].count + kAll - 1) % kAll]; return (p >> 16) + (p >> 8 & 255) + (p & 255); };
+        auto light = [&](int k) { return t_[lane].px[(size_t)(B - 1 - k) * kAll + (t_[lane].count + kAll - 1) % kAll]; };
         int best = 0;
         for (int k = 1; k < B; k++) if (light(k) > light(best)) best = k;
         return best * kRate / N;
@@ -160,12 +161,15 @@ public:
             if (!t.bmp) to->CreateBitmap(D2D1::SizeU(2 * kAll, B), D2D1::BitmapProperties({DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE}), &t.bmp), t.fresh = kAll;
             if (t.bmp) {
                 const UINT end = (UINT)(t.count % kAll);  // where the next column goes, so the oldest is there
+                std::vector<uint32_t> px;
                 for (UINT n; t.fresh; t.fresh -= n) {
                     const UINT from = (end + kAll - t.fresh) % kAll;
                     n = (std::min)((UINT)t.fresh, kAll - from);
+                    px.resize((size_t)n * B);
+                    for (UINT i = 0; i < n * B; i++) px[i] = colours_[t.px[(size_t)(i / n) * kAll + from + i % n]];
                     for (UINT x : {from, from + kAll}) {
                         const D2D1_RECT_U where = {x, 0, x + n, B};
-                        t.bmp->CopyFromMemory(&where, &t.px[from], kAll * 4);
+                        t.bmp->CopyFromMemory(&where, px.data(), n * 4);
                     }
                 }
                 to->DrawBitmap(t.bmp.Get(), D2D1::RectF(left, y0, left + kAll * step, y0 + high), 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -186,7 +190,7 @@ private:
     static constexpr float kNone = -999;
     struct Trace {
         std::vector<float> in, db;  // samples: the last N shown, then those not shown yet; the level of each column
-        std::vector<uint32_t> px;   // the spectrogram, 8 kHz at the top; column c is at c % kAll
+        std::vector<uint8_t> px;    // the spectrogram, 8 kHz at the top; column c is at c % kAll. Levels in 0.3 dB, see colours_
         long long count = 0;        // columns so far
         double edge = 0;            // of these, how many have passed the right edge
         int fresh = 0;              // the newest columns that the bitmap doesn't have
@@ -201,10 +205,11 @@ private:
         ComPtr<IDWriteTextLayout> set;
     } labels_[4 + 5 * kLanes];
     double since_ = 1;  // seconds since the figures were renewed
+    uint32_t colours_[256];  // of the levels from -105 to -25 dB
     float win_[N];
     std::complex<float> tw_[N / 2];
 
-    // Black at -105 dB over blue and yellow to white at -25; hiss at -55 dB in all has about -77 in each frequency.
+    // Black at -105 dB over blue and yellow to white at -25 (that is what px keeps); hiss at -55 dB in all has about -77 in each frequency.
     static uint32_t colour(double db) {
         static const int stops[5][3] = {{12, 12, 12}, {30, 45, 120}, {85, 182, 233}, {250, 215, 90}, {255, 255, 255}};
         const double at = (std::min)((std::max)((db + 105) / 80 * 4, 0.0), 3.999);

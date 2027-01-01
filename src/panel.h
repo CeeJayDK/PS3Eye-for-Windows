@@ -23,7 +23,7 @@ void drawScope(HDC dc, const RECT &r, const Scope &s, const Settings *curve);
 class Panel {
 public:
     // Dialog size the controls need, in dialog units.
-    static constexpr int kColumn = 244, kWidth = 2 * kColumn, kHeight = 190;  // two columns, under the tabs
+    static constexpr int kColumn = 244, kWidth = 2 * kColumn, kHeight = 210;  // two columns, under the tabs
     static constexpr int kTop = 22;  // where a tab's content starts
     static constexpr int kStackedHeight = 342;  // with the second column under the first, for a window beside the picture
     static constexpr int kCameraTab = 0, kWhiteTab = 1, kProcessingTab = 2, kPictureTab = 3, kSoundTab = 4;
@@ -33,7 +33,7 @@ public:
     explicit Panel(bool stacked = false) : stacked_(stacked) {}
     // Where a tab's second column starts, in dialog units.
     POINT second(int tab) const {
-        static constexpr int under[] = {161, 120, 96, 169, 123};  // the first columns' lower ends (paneltest checks the rows against them)
+        static constexpr int under[] = {187, 120, 96, 169, 123};  // the first columns' lower ends (paneltest checks the rows against them)
         return stacked_ ? POINT{0, under[tab]} : POINT{kColumn, kTop};
     }
     // Returns true when the user changed the settings. `window`: adds a Close button.

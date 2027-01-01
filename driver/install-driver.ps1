@@ -3,7 +3,7 @@
   Installs ps3eye-winusb.inf (inbox WinUSB for the PS3 Eye camera interface) the way libwdi/Zadig does.
 .DESCRIPTION
   Run elevated. Steps: check the camera's current driver; copy the INF and unsigned catalog to a
-  private staging folder; create a one-off self-signed code-signing certificate; sign the catalog;
+  staging folder that only administrators can open; create a one-off self-signed code-signing certificate; sign the catalog;
   trust the public certificate (LocalMachine Root + TrustedPublisher); delete the private key;
   pnputil /add-driver /install. Every step is logged to install-driver.log next to this script.
   Exit code 0 = installed or skipped (WinUSB already bound), 1 = failure.
@@ -83,16 +83,19 @@ try {
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     if (-not $admin) { throw 'This script must run elevated (as administrator).' }
 
-    # 2. Private staging copy, so the shipped catalog stays unsigned and reusable.
-    $staging = Join-Path $env:TEMP ('ps3eye-driver-' + [guid]::NewGuid())
-    New-Item -ItemType Directory -Path $staging | Out-Null
+    # 2. Staging copy, so the shipped catalog stays unsigned and reusable. Not in the user's own temp folder: another program of
+    # theirs could change the files there just before they are signed and trusted. Made with its rights, so it is never open.
+    $staging = Join-Path $env:SystemRoot ('Temp\ps3eye-driver-' + [guid]::NewGuid())
+    $only = New-Object Security.AccessControl.DirectorySecurity
+    $only.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')  # SYSTEM and Administrators, nothing inherited
+    [IO.Directory]::CreateDirectory($staging, $only) | Out-Null
     Copy-Item -LiteralPath (@($InfName, $CatName) + $Extra | ForEach-Object { Join-Path $PkgDir $_ }) -Destination $staging
     Log "Staged $InfName, $CatName $Extra in $staging"
 
-    # 3. One-off signing certificate (private key never exportable, deleted below).
-    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $Subject -CertStoreLocation Cert:\CurrentUser\My `
+    # 3. One-off signing certificate (private key never exportable, deleted below). In the machine's store: only administrators can use its key.
+    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $Subject -CertStoreLocation Cert:\LocalMachine\My `
         -KeyExportPolicy NonExportable -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(30)
-    $certPath = "Cert:\CurrentUser\My\$($cert.Thumbprint)"
+    $certPath = "Cert:\LocalMachine\My\$($cert.Thumbprint)"
     Log "Created signing certificate $($cert.Thumbprint) ($Subject), valid to $($cert.NotAfter)"
 
     # 4. Sign the staged catalog. Untrusted-root status is expected until step 6.
@@ -158,13 +161,17 @@ try {
         $k.Close()
         Log "Shared settings HKLM\$key ready (Users may change values); copied $n values from this user's settings"
         $dir = Join-Path $env:ProgramData 'PS3 Eye Camera\dark'
+        # Any user can make these folders, or a link in their place that leads elsewhere: then only the link goes.
+        foreach ($p in (Split-Path $dir), $dir) {
+            if ((Test-Path -LiteralPath $p) -and (Get-Item -LiteralPath $p -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { [IO.Directory]::Delete($p); Log "Removed the link $p" }
+        }
         New-Item -ItemType Directory -Force $dir | Out-Null
         $acl = (Get-Item $dir).GetAccessControl([Security.AccessControl.AccessControlSections]::Access)
         $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $users, 'Modify', $inherit, 'None', 'Allow'))
         $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $local, 'ReadAndExecute', $inherit, 'None', 'Allow'))
         (Get-Item $dir).SetAccessControl($acl)
-        $dark = @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'PS3 Eye Camera\dark\*') -Include 'dark5-*.bin', 'bias5-*.bin', 'pixels1-*.bin' -ErrorAction SilentlyContinue)
+        $dark = @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'PS3 Eye Camera\dark\*') -Include 'dark5-*.bin', 'bias5-*.bin', 'pixels1-*.bin', 'masked1-*.bin' -ErrorAction SilentlyContinue)
         $dark | Copy-Item -Destination $dir -Force
         Log "Shared dark frames $dir ready (Users may change files); copied $($dark.Count) files"
     }

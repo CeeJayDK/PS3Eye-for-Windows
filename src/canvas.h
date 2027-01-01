@@ -12,8 +12,31 @@
 
 namespace ps3eye {
 
+// The graphics card, for all canvases of one thread: its driver takes 36 MB of memory and 30 MB of the card's own each time it is asked.
+struct Card {
+    Microsoft::WRL::ComPtr<ID3D11Device> d3d;
+    Microsoft::WRL::ComPtr<ID2D1Device> d2d;
+    bool ready() {
+        if (d3d && d2d && SUCCEEDED(d3d->GetDeviceRemovedReason())) return true;
+        d3d.Reset(), d2d.Reset();
+        for (D3D_DRIVER_TYPE t : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP})
+            if (!d3d) D3D11CreateDevice(nullptr, t, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &d3d, nullptr, nullptr);
+        Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+        return d3d && SUCCEEDED(d3d.As(&dxgi)) && SUCCEEDED(D2D1CreateDevice(dxgi.Get(), nullptr, &d2d));
+    }
+    void tidy() {  // what was let go of goes back to Windows now, and what Direct2D and the driver keep for later
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> now;
+        Microsoft::WRL::ComPtr<IDXGIDevice3> dxgi;
+        if (!d3d || !d2d) return;
+        d2d->ClearResources();
+        d3d->GetImmediateContext(&now), now->ClearState(), now->Flush();
+        if (SUCCEEDED(d3d.As(&dxgi))) dxgi->Trim();
+    }
+};
+
 class Canvas {
 public:
+    explicit Canvas(Card &card) : card_(card) {}
     ~Canvas() { drop(); }
     // Gets the window's canvas ready at its present size. False: not possible now.
     bool ready(HWND hwnd) {
@@ -63,24 +86,21 @@ private:
     template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
     static constexpr UINT kFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     bool make(HWND hwnd) {
-        ComPtr<ID3D11Device> d3d;
-        for (D3D_DRIVER_TYPE t : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP})
-            if (!d3d) D3D11CreateDevice(nullptr, t, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &d3d, nullptr, nullptr);
         ComPtr<IDXGIDevice> dxgi;
-        ComPtr<IDXGIAdapter> card;
+        ComPtr<IDXGIAdapter> adapter;
         ComPtr<IDXGIFactory2> factory;
         ComPtr<IDXGISwapChain1> chain;
-        ComPtr<ID2D1Device> d2d;
-        if (!d3d || FAILED(d3d.As(&dxgi)) || FAILED(dxgi->GetAdapter(&card)) || FAILED(card->GetParent(IID_PPV_ARGS(&factory)))) return false;
+        if (!card_.ready() || FAILED(card_.d3d.As(&dxgi)) || FAILED(dxgi->GetAdapter(&adapter)) || FAILED(adapter->GetParent(IID_PPV_ARGS(&factory)))) return false;
         DXGI_SWAP_CHAIN_DESC1 d = {};
         d.Format = DXGI_FORMAT_B8G8R8A8_UNORM, d.SampleDesc.Count = 1, d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         d.BufferCount = 2, d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD, d.Flags = kFlags;
-        if (FAILED(factory->CreateSwapChainForHwnd(d3d.Get(), hwnd, &d, nullptr, nullptr, &chain)) || FAILED(chain.As(&chain_))) return false;
+        if (FAILED(factory->CreateSwapChainForHwnd(card_.d3d.Get(), hwnd, &d, nullptr, nullptr, &chain)) || FAILED(chain.As(&chain_))) return false;
         factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES);
         chain_->SetMaximumFrameLatency(1);  // drawn just in time, not queued up
         turn_ = chain_->GetFrameLatencyWaitableObject();
-        return SUCCEEDED(D2D1CreateDevice(dxgi.Get(), nullptr, &d2d)) && SUCCEEDED(d2d->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &to_));
+        return SUCCEEDED(card_.d2d->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &to_));
     }
+    Card &card_;
     ComPtr<IDXGISwapChain2> chain_;
     ComPtr<ID2D1DeviceContext> to_;
     HANDLE turn_ = nullptr;

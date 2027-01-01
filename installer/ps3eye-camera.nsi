@@ -11,6 +11,8 @@ ManifestDPIAware true
 !searchparse /file "..\src\version.h" '#define APP_VERSION_STR "' VERSION '"'
 !define NAME "PS3 Eye Camera"
 !define APP "PS3 Eye Camera.exe"
+; By full path: a bare name is looked for beside the setup first, so among the downloads.
+!define PS '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"'
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\PS3EyeCamera"
 
 Name "${NAME}"
@@ -35,8 +37,6 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !define MUI_TEXTCOLOR "E7E9ED"
 !define MUI_FINISHPAGE_LINK_COLOR "55B6E9"
 !define MUI_INSTFILESPAGE_COLORS "${MUI_TEXTCOLOR} ${SURFACE}"
-!define MUI_DIRECTORYPAGE_BGCOLOR "${SURFACE}"
-!define MUI_DIRECTORYPAGE_TEXTCOLOR "${MUI_TEXTCOLOR}"
 !define MUI_CUSTOMFUNCTION_GUIINIT DarkWindow
 !define MUI_CUSTOMFUNCTION_UNGUIINIT un.DarkWindow
 !define MUI_ICON "..\res\ps3eye.ico"
@@ -56,8 +56,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !define MUI_FINISHPAGE_LINK_LOCATION "https://github.com/CeeJayDK/PS3Eye-for-Windows/releases"
 !insertmacro MUI_PAGE_WELCOME
 Page custom ModernPage ModernLeave
-!define MUI_PAGE_CUSTOMFUNCTION_SHOW DarkPage
-!insertmacro MUI_PAGE_DIRECTORY
+; No page for the folder: outside Program Files any program could replace what runs from it as administrator, or in the sound service.
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW DarkPage
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW DarkFinish
@@ -307,11 +306,11 @@ Function RunApp  ; as the signed-in user, not elevated
 FunctionEnd
 
 !macro CloseApp  ; asked first: a program that is forced to end leaves the camera's red light on
-  nsExec::Exec 'taskkill /im "${APP}"'
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /im "${APP}"'
   Pop $0
   ${If} $0 == 0
     Sleep 2500
-    nsExec::Exec 'taskkill /im "${APP}" /f'
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /im "${APP}" /f'
     Pop $0
   ${EndIf}
 !macroend
@@ -353,18 +352,18 @@ Section "-Install"
   DetailPrint "Installing the camera driver (kept if one is already working)..."
   StrCpy $0 1
   ${If} $Modern == 1
-    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\install-driver.ps1" -FrameServer'
+    nsExec::ExecToLog '${PS} -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\install-driver.ps1" -FrameServer'
     Pop $0
   ${EndIf}
   ${If} $0 != 0  ; not asked for, or it failed: the plain driver
   ${AndIf} $0 != 3010
-    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\install-driver.ps1"'
+    nsExec::ExecToLog '${PS} -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\install-driver.ps1"'
     Pop $0
   ${EndIf}
   ${If} $0 == 3010  ; Windows itself needs a restart for the driver: the last page asks for it
     SetRebootFlag true
   ${ElseIf} $0 != 0
-    MessageBox MB_ICONEXCLAMATION "The camera driver could not be installed (see $INSTDIR\driver\install-driver.log). The rest is installed; run setup again to retry."
+    MessageBox MB_ICONEXCLAMATION "The camera driver could not be installed (see $INSTDIR\driver\install-driver.log). The rest is installed; run setup again to retry." /SD IDOK
   ${EndIf}
 
   DetailPrint "Registering the camera for apps..."
@@ -373,17 +372,17 @@ Section "-Install"
     ExecWait '"$WINDIR\System32\regsvr32.exe" /s "$INSTDIR\ps3eye-camera.ax"' $0
     ${EnableX64FSRedirection}
     ${If} $0 != 0
-      MessageBox MB_ICONEXCLAMATION "The camera could not be registered for 64-bit apps (regsvr32 error $0)."
+      MessageBox MB_ICONEXCLAMATION "The camera could not be registered for 64-bit apps (regsvr32 error $0)." /SD IDOK
     ${EndIf}
   ${EndIf}
   ExecWait '"$WINDIR\System32\regsvr32.exe" /s "$INSTDIR\ps3eye-camera32.ax"' $0
   ${If} $0 != 0
-    MessageBox MB_ICONEXCLAMATION "The camera could not be registered for 32-bit apps (regsvr32 error $0)."
+    MessageBox MB_ICONEXCLAMATION "The camera could not be registered for 32-bit apps (regsvr32 error $0)." /SD IDOK
   ${EndIf}
 
   ${If} ${RunningX64}
     DetailPrint "Setting up and naming the microphone (sound stops for a moment)..."
-    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\mic-effect.ps1"'
+    nsExec::ExecToLog '${PS} -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\mic-effect.ps1"'
     Pop $0
     ${If} $0 != 0
       MessageBox MB_ICONEXCLAMATION "The microphone clean-up could not be set up (see $INSTDIR\driver\mic-effect.log). The microphone works without it." /SD IDOK
@@ -414,6 +413,7 @@ SectionEnd
 
 Section "Uninstall"
   !insertmacro CloseApp
+  StrCpy $R8 ""  ; the logs of what could not be removed
   ${If} ${RunningX64}
     ${DisableX64FSRedirection}
     ExecWait '"$WINDIR\System32\regsvr32.exe" /u /s "$INSTDIR\ps3eye-camera.ax"'
@@ -421,14 +421,27 @@ Section "Uninstall"
   ${EndIf}
   ExecWait '"$WINDIR\System32\regsvr32.exe" /u /s "$INSTDIR\ps3eye-camera32.ax"'
   ${If} ${RunningX64}  ; before the shared settings go, which the next script removes
-    nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\mic-effect.ps1" -Undo'
+    nsExec::ExecToLog '${PS} -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\mic-effect.ps1" -Undo'
     Pop $0
+    ${If} $0 != 0  ; also "error"
+      StrCpy $R8 "$\r$\n$INSTDIR\driver\mic-effect.log"
+    ${EndIf}
   ${EndIf}
   ; Removes only this setup's driver package; another WinUSB driver (CL-Eye's) is not touched.
-  nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\usb-sleep.ps1" -Off'
+  nsExec::ExecToLog '${PS} -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\usb-sleep.ps1" -Off'
   Pop $0
-  nsExec::ExecToLog 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\uninstall-driver.ps1"'
-  Pop $0
+  nsExec::ExecToLog '${PS} -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\driver\uninstall-driver.ps1"'
+  Pop $R9
+  ${If} $R9 != 0
+  ${AndIf} $R9 != 3010
+    StrCpy $R8 "$R8$\r$\n$INSTDIR\driver\uninstall-driver.log"
+  ${EndIf}
+  ${If} $R8 != ""  ; what follows deletes the scripts and the entry in Windows' list of apps: then nothing could try again
+    SetErrorLevel 2
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "The driver or the microphone clean-up could not be removed. See:$R8$\r$\n$\r$\nChoose No to keep the program, then close programs that use the camera, unplug it and uninstall again.$\r$\n$\r$\nDelete the program anyway?" /SD IDNO IDYES anyway
+    Abort "Not everything could be removed: uninstall again."
+    anyway:
+  ${EndIf}
   ExecWait '"$INSTDIR\${APP}" /names off' $0
   Delete "$SMPROGRAMS\${NAME}.lnk"
   Delete "$SMPROGRAMS\${NAME} guide.lnk"
@@ -444,4 +457,7 @@ Section "Uninstall"
   RMDir /REBOOTOK "$INSTDIR"
   DeleteRegKey HKLM "${UNINST_KEY}"
   ; The camera settings in HKCU\Software\PS3 Eye Camera stay, as most apps leave their settings.
+  ${If} $R9 == 3010
+    MessageBox MB_ICONINFORMATION "Restart Windows to finish removing the camera driver." /SD IDOK
+  ${EndIf}
 SectionEnd

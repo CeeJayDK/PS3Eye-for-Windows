@@ -1,7 +1,8 @@
 // The registered filter in a real DirectShow graph, with a renderer that only counts:
 //   graphtest [cycles]   (default 20)
-//   graphtest FILE.ax [exposure]   that build of the filter, not registered, with settings of its own (testsettings.h): rates and levels,
-//                                  and what an exposure time comes to; with "exposure" only that
+//   graphtest FILE.ax [exposure]   that build of the filter, not registered: rates and levels, and what an exposure time comes to; with
+//                                  "exposure" only that
+// Both with settings of their own (testsettings.h).
 // For each format and two modes it streams 2 s and reports frame rate and how old frames
 // are on arrival (stream time now - sample start, the time since the frame's last USB
 // transfer). Then it starts and stops the graph `cycles` times with settings changes in
@@ -30,7 +31,8 @@ public:
     HRESULT DoRenderSample(IMediaSample *s) override {
         REFERENCE_TIME a, b;
         CRefTime now;
-        if (SUCCEEDED(s->GetTime(&a, &b)) && SUCCEEDED(StreamTime(now))) ages.push_back((now.m_time - a) / 10000.0);
+        if (SUCCEEDED(s->GetTime(&a, &b)) && SUCCEEDED(StreamTime(now)))  // our filter adds 2 ms
+            ages.push_back((now.m_time - a) / 10000.0 + 2), future += a > now.m_time + 10000000;
         frames++;
         BYTE *p;
         const long n = s->GetActualDataLength();
@@ -40,7 +42,7 @@ public:
         return S_OK;
     }
     std::vector<double> ages;
-    int frames = 0;
+    int frames = 0, future = 0;  // the second: due more than a second later, so Windows' own renderers would stand still
     double level = 0;  // mean byte of the last frame
 };
 
@@ -78,17 +80,11 @@ int main(int argc, char **argv) {
         if (FAILED(CLSIDFromString(w, &other))) { printf("bad CLSID\n"); return 2; }
     }
     const bool file = argc > 1 && strstr(argv[1], ".ax");
-    if (file && !testSettings()) { printf("set PS3EYE_TEST_CAMERA to a camera's id\n"); return 2; }
-    // The registered filter reads and saves the user's settings: never two at once, or one saves the other's.
-    if (!file && GetEnvironmentVariableW(L"PS3EYE_TEST_CAMERA", nullptr, 0)) { printf("PS3EYE_TEST_CAMERA needs the path of an .ax file\n"); return 2; }
+    // Never the user's settings, for the registered filter either: a test that is stopped halfway can't put them back.
+    if (other == GUID_NULL && !testSettings()) { printf("set PS3EYE_TEST_CAMERA to a camera's id\n"); return 2; }
     int cycles = other != GUID_NULL ? 0 : argc > 1 ? atoi(argv[1]) : 20;
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const std::wstring camera = ps3eye::cameraNumbered(1);  // the first entry's
-    ps3eye::Settings saved = ps3eye::loadSettings(camera);
-    if (other == GUID_NULL && !file) {
-        ps3eye::Settings s;  // defaults for the measurements
-        ps3eye::saveSettings(s, camera);
-    }
     IGraphBuilder *graph;
     IBaseFilter *cam;
     check(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_IGraphBuilder, (void **)&graph), "graph");
@@ -99,6 +95,16 @@ int main(int argc, char **argv) {
         check(get ? get(CLSID_PS3EyeCamera, IID_IClassFactory, (void **)&cf) : E_FAIL, "load the file");
         check(cf->CreateInstance(nullptr, IID_IBaseFilter, (void **)&cam), "camera filter");
         cf->Release();
+        for (int n = 1; n <= ps3eye::kListed; n++) {  // every camera's entry has its class in the file
+            CLSID is;
+            check(CLSIDFromString(ps3eye::entryClass(n).c_str(), &is), "an entry's class");
+            check(get(is, IID_IClassFactory, (void **)&cf), "an entry's class in the file");
+            IBaseFilter *one;
+            check(cf->CreateInstance(nullptr, IID_IBaseFilter, (void **)&one), "an entry's filter");
+            CLSID says;
+            check(one->GetClassID(&says) == S_OK && says == is ? S_OK : E_FAIL, "an entry's filter's own class");
+            one->Release(), cf->Release();
+        }
     } else check(CoCreateInstance(other != GUID_NULL ? other : CLSID_PS3EyeCamera, nullptr, CLSCTX_INPROC_SERVER, IID_IBaseFilter, (void **)&cam), "camera filter");
     HRESULT hr = S_OK;
     auto *ren = new CountRenderer(&hr);
@@ -150,9 +156,9 @@ int main(int argc, char **argv) {
         }
         DeleteMediaType(mt);
     };
-    if (file) {  // 640@75, 320@187 and the last five 4:3 modes (120, 100, 375, 300 and 250 fps), then those of 640x360 and 640x400
+    if (file) {  // 640@75, 320@187 and the last five 4:3 modes (120, 100, 375, 300 and 250 fps), then those of 640x360 and 640x400, and the fastest
         for (int c = argc > 2 ? count : 0; c < count; c++)
-            if (c / 3 == 1 || c / 3 == 6 || c >= count - 57) run(c, 1500, true);
+            if (c / 3 == 1 || c / 3 == 6 || c >= count - 66) run(c, 1500, true);
         // An exposure of 2^-7 s in sensor lines, by the mode: 320x240 has fewer and longer ones.
         IKsTopologyInfo *nodes;
         ICameraControl *cc;
@@ -167,6 +173,7 @@ int main(int argc, char **argv) {
         }
         cc->Release(), nodes->Release();
     }
+    if (ren->future) printf("%d pictures with a time far ahead FAIL\n", ren->future), bad += ren->future;
     if (other != GUID_NULL || file) {
         for (int c = 0; !file && c < count && c < 3; c++) run(c, 2000, true);
         mc->Release(); cfg->Release(); out->Release(); graph->Release(); cam->Release();
@@ -216,7 +223,6 @@ int main(int argc, char **argv) {
                f1 - f0, ((long long)s1.priv - (long long)s0.priv) / 1024, (unsigned long long)s1.priv / 1024);
     }
 
-    ps3eye::saveSettings(saved, camera);
     cfg->Release(), mc->Release(), out->Release();
     graph->RemoveFilter(ren), graph->RemoveFilter(cam);
     cam->Release(), ren->Release(), graph->Release();

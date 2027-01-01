@@ -3,10 +3,12 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <uxtheme.h>
 #include <algorithm>
 #include <string>
 #include <vector>
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "uxtheme.lib")
 
 namespace ps3eye {
 namespace theme {
@@ -152,6 +154,14 @@ void draw(HWND w, HDC dc, RECT r) {
             box(dc, b, on ? enabled ? kAccent : kBorder : enabled ? kSurface : kBack, on ? enabled ? kAccent : kBorder : enabled ? edge : kBorder, px(w, 3));
             if (on) stroke(dc, kBack, px(w, 2), {{b.left + px(w, 3), b.top + px(w, 7)}, {b.left + px(w, 6), b.top + px(w, 10)}, {b.left + px(w, 11), b.top + px(w, 4)}});
             focus.left = r.left += size + px(w, 6);
+            wchar_t *after = wcschr(text, L'\t');  // a second column
+            if (after) {
+                *after++ = 0;
+                RECT b2 = {r.left + px(w, 84), r.top, r.right, r.bottom};
+                SetTextColor(dc, enabled ? kMuted : kBorder);
+                DrawTextW(dc, after, -1, &b2, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                SetTextColor(dc, ink);
+            }
             DrawTextW(dc, text, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         } else if (const wchar_t glyph = (wchar_t)(UINT_PTR)GetPropW(w, kGlyph)) {  // in the title bar: drawn, no font needed
             const bool close = glyph == 'x', hot = state & (BST_HOT | BST_PUSHED);
@@ -294,6 +304,78 @@ void frame(HWND top) {
     if (on()) DwmSetWindowAttribute(top, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);  // no effect before Windows 10 2004
 }
 
+INT_PTR dialog(HWND parent, const wchar_t *title, DLGPROC proc, LPARAM lp) {
+    struct { DLGTEMPLATE t; WORD menu, cls, title, points; wchar_t font[12]; } d = {{DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, 0, 0, 100, 50}, 0, 0, 0, 9, L"Bahnschrift"};
+    struct Start { const wchar_t *title; DLGPROC proc; LPARAM lp; } s = {title, proc, lp};
+    return DialogBoxIndirectParamW(nullptr, &d.t, parent, [](HWND w, UINT msg, WPARAM wp, LPARAM lp) -> INT_PTR {
+        if (msg != WM_INITDIALOG) return FALSE;
+        const Start &s = *(Start *)lp;
+        SetWindowTextW(w, s.title);
+        SetWindowLongPtrW(w, DWLP_DLGPROC, (LONG_PTR)s.proc);
+        return s.proc(w, msg, wp, s.lp);
+    }, (LPARAM)&s);
+}
+
+void fit(HWND w, int width, int height) {
+    RECT r = {0, 0, width, height}, p;
+    MapDialogRect(w, &r);
+    AdjustWindowRectExForDpi(&r, GetWindowLongW(w, GWL_STYLE), FALSE, GetWindowLongW(w, GWL_EXSTYLE), GetDpiForWindow(w));
+    HWND over = GetWindow(w, GW_OWNER);
+    MONITORINFO m = {sizeof m};
+    GetMonitorInfoW(MonitorFromWindow(over ? over : w, MONITOR_DEFAULTTONEAREST), &m);
+    if (!over || IsIconic(over) || !GetWindowRect(over, &p)) p = m.rcWork;
+    const int wide = r.right - r.left, high = r.bottom - r.top;
+    const int x = (std::max)(m.rcWork.left, (std::min)((p.left + p.right - wide) / 2, m.rcWork.right - wide)), y = (std::max)(m.rcWork.top, (std::min)((p.top + p.bottom - high) / 2, m.rcWork.bottom - high));
+    SetWindowPos(w, nullptr, x, y, wide, high, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+namespace { struct Question { const wchar_t *heading, *text, *yes; HFONT font; }; }
+static INT_PTR CALLBACK askProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) return EndDialog(w, LOWORD(wp));
+    if (msg != WM_INITDIALOG) return FALSE;
+    Question &q = *(Question *)lp;
+    window(w), frame(w);
+    HFONT font = (HFONT)SendMessageW(w, WM_GETFONT, 0, 0);
+    LOGFONTW f;
+    GetObjectW(font, sizeof f, &f);
+    f.lfHeight = f.lfHeight * 4 / 3;
+    q.font = CreateFontIndirectW(&f);
+    RECT unit = {7, 7, 260, 8};  // the margins, the width of the text, and what a height is measured by
+    MapDialogRect(w, &unit);
+    HDC dc = GetDC(w);
+    int y = unit.top;
+    for (int i : {0, 1}) {
+        const wchar_t *t = i ? q.text : q.heading;
+        RECT r = {0, 0, unit.right, 0};
+        const HGDIOBJ old = SelectObject(dc, i ? font : q.font);
+        DrawTextW(dc, t, -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, old);
+        HWND c = CreateWindowExW(0, L"STATIC", t, WS_CHILD | WS_VISIBLE | SS_NOPREFIX, unit.left, y, unit.right, r.bottom, w, nullptr, nullptr, nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)(i ? font : q.font), FALSE);
+        y += r.bottom + unit.top;
+    }
+    ReleaseDC(w, dc);
+    const int at = MulDiv(y, 8, unit.bottom) + 3;  // in dialog units again
+    for (int i : {0, 1}) {
+        RECT r = {i ? 217 : 163, at, i ? 267 : 213, at + 14};
+        MapDialogRect(w, &r);
+        HWND c = CreateWindowExW(0, L"BUTTON", i ? L"Cancel" : q.yes, WS_CHILD | WS_VISIBLE | WS_TABSTOP | (i ? BS_PUSHBUTTON : BS_DEFPUSHBUTTON), r.left, r.top, r.right - r.left, r.bottom - r.top, w, (HMENU)(INT_PTR)(i ? IDCANCEL : IDOK), nullptr, nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)font, FALSE);
+        control(c);
+    }
+    fit(w, 274, at + 21);
+    MessageBeep(MB_ICONQUESTION);
+    SetFocus(GetDlgItem(w, IDOK));
+    return FALSE;
+}
+
+bool ask(HWND parent, const wchar_t *title, const wchar_t *heading, const wchar_t *text, const wchar_t *yes) {
+    Question q = {heading, text, yes, nullptr};
+    const bool r = dialog(parent, title, askProc, (LPARAM)&q) == IDOK;
+    DeleteObject(q.font);
+    return r;
+}
+
 int barHeight(HWND w) { return on() && GetWindowLongW(w, GWL_STYLE) & WS_CAPTION ? px(w, kBar) : 0; }
 
 void barButton(HWND b, wchar_t glyph) {
@@ -303,10 +385,48 @@ void barButton(HWND b, wchar_t glyph) {
     tip(b, name);
 }
 
+// As MonitorMage's: its surface, thin border, round corners and small Bahnschrift.
+static HRGN tipShape(HWND w, int inset) {
+    RECT r;
+    GetWindowRect(w, &r);
+    const int d = (std::max)(px(w, 8) - 2 * inset, 1);
+    return CreateRoundRectRgn(inset, inset, r.right - r.left - inset, r.bottom - r.top - inset, d, d);
+}
+
+static LRESULT CALLBACK tipProc(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR font) {
+    if (msg == WM_NCDESTROY) DeleteObject((HFONT)font), RemoveWindowSubclass(w, tipProc, 1);
+    const LRESULT r = msg == WM_NCPAINT ? 0 : DefSubclassProc(w, msg, wp, lp);
+    if (msg == WM_WINDOWPOSCHANGED && !(((WINDOWPOS *)lp)->flags & SWP_NOSIZE)) SetWindowRgn(w, tipShape(w, 0), TRUE);
+    if (msg == WM_NCPAINT || msg == WM_PAINT) {
+        RECT b;
+        GetWindowRect(w, &b), OffsetRect(&b, -b.left, -b.top);
+        HDC dc = GetWindowDC(w);
+        HRGN edge = tipShape(w, 0), inside = tipShape(w, 1), middle = CreateRectRgn(2, 2, b.right - 2, b.bottom - 2);
+        HBRUSH border = CreateSolidBrush(kBorder), fill = CreateSolidBrush(kSurface);
+        CombineRgn(edge, edge, inside, RGN_DIFF), CombineRgn(inside, inside, middle, RGN_DIFF);  // over the edge Windows drew
+        FillRgn(dc, inside, fill), FillRgn(dc, edge, border);
+        for (HGDIOBJ o : {(HGDIOBJ)edge, (HGDIOBJ)inside, (HGDIOBJ)middle, (HGDIOBJ)border, (HGDIOBJ)fill}) DeleteObject(o);
+        ReleaseDC(w, dc);
+    }
+    return r;
+}
+
+void tipLook(HWND w) {
+    if (!on() || !w) return;
+    SetWindowTheme(w, L"", L"");
+    HFONT font = CreateFontW(-px(w, 11), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Bahnschrift");
+    SendMessageW(w, WM_SETFONT, (WPARAM)font, FALSE);
+    RECT margin = {px(w, 6), px(w, 3), px(w, 6), px(w, 3)};
+    SendMessageW(w, TTM_SETMARGIN, 0, (LPARAM)&margin);
+    SendMessageW(w, TTM_SETTIPBKCOLOR, kSurface, 0), SendMessageW(w, TTM_SETTIPTEXTCOLOR, kText, 0);
+    SetWindowSubclass(w, tipProc, 1, (DWORD_PTR)font);
+}
+
 HWND tips(HWND owner) {
     HWND w = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, owner, nullptr, nullptr, nullptr);
     SendMessageW(w, TTM_SETMAXTIPWIDTH, 0, px(owner, 320));  // so that long texts wrap
     SendMessageW(w, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
+    tipLook(w);
     return w;
 }
 

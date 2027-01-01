@@ -10,6 +10,11 @@
 #include "../../src/app.h"
 #include "../../src/panel.h"
 #include "../../src/soundgraph.h"
+#include "../../src/theme.h"
+#include "../../src/darkwindow.h"
+#include "../../src/settings.h"
+#include <functional>
+#include <thread>
 using namespace ps3eye;
 static Panel panel(true), wide;  // as in the settings app, and as in other programs
 static int bad;
@@ -141,6 +146,86 @@ static void picture(HWND dlg, const std::wstring &file) {
     if (FILE *f = _wfopen(file.c_str(), L"wb")) fwrite(&h, sizeof h, 1, f), fwrite(&bi.bmiHeader, sizeof bi.bmiHeader, 1, f), fwrite(px, size, 1, f), fclose(f);
 }
 
+// Opens a dialog of ours, and works it from another thread as a user would.
+static void dialogTest(const wchar_t *title, const std::function<void()> &open, const std::function<void(HWND)> &use) {
+    std::thread user([&] {
+        HWND w = nullptr;
+        for (int i = 0; i < 500 && !(w && IsWindowVisible(w)); i++) Sleep(10), w = FindWindowW(L"#32770", title);
+        CHECK(w);
+        if (w) Sleep(50), use(w);
+    });
+    open();
+    user.join();
+}
+
+static void darkTest(const std::wstring &folder) {  // the window that asks for which modes; LOCALAPPDATA is a folder of the test's own by now
+    DarkMaps m;
+    m.camera = kEye, m.fixed.resize(320 * 240), m.w = 320, m.h = 240, std::fill_n(m.black[0], 4, (int16_t)1168);
+    for (int f : {375, 60}) m.fps = f, CHECK(saveDark(m));
+    m.bias = true, m.fps = 30, CHECK(saveDark(m));
+    const DarkModes all = darkModes();
+    DarkModes got;
+    auto run = [&](const std::function<void(HWND)> &use) { dialogTest(L"Capture dark frames", [&] { got = chooseDark(nullptr, kEye, L"Camera 1", 320, 60); }, use); };
+    auto press = [](HWND w, int id) { SendMessageW(w, WM_COMMAND, id, (LPARAM)GetDlgItem(w, id)); };
+    auto ok = [&](HWND w) { CHECK(IsWindowEnabled(GetDlgItem(w, IDOK))), PostMessageW(w, WM_COMMAND, IDOK, 0); };
+    auto saved = [](const DarkMode &d) { return d == DarkMode(320, 375) || d == DarkMode(320, 60); };
+    run([&](HWND w) {
+        if (folder.size()) picture(w, folder + L"\\dark.bmp");
+        ok(w);  // as it opens: what is missing from 15 fps up
+    });
+    CHECK(got.size() == (size_t)std::count_if(all.begin(), all.end(), [&](auto &d) { return d.second >= 15 && !saved(d); }) && std::none_of(got.begin(), got.end(), saved));
+    run([&](HWND w) { press(w, 202), ok(w); });  // All: the missing ones first
+    CHECK(got.size() == all.size() && saved(got[got.size() - 1]) && saved(got[got.size() - 2]) && got[got.size() - 2] == DarkMode(320, 60));
+    run([&](HWND w) { press(w, 204), ok(w); });  // This mode
+    CHECK((got == DarkModes{{320, 60}}));
+    run([&](HWND w) {  // None, then one by hand
+        press(w, 205), CHECK(!IsWindowEnabled(GetDlgItem(w, IDOK)));
+        SendMessageW(GetDlgItem(w, 101), BM_CLICK, 0, 0), ok(w);
+    });
+    CHECK((got == DarkModes{all[1]}));
+    run([&](HWND w) { PostMessageW(w, WM_COMMAND, IDCANCEL, 0); });
+    CHECK(got.empty());
+    bool yes = true;
+    dialogTest(L"Defaults", [&] { yes = theme::ask(nullptr, L"Defaults", L"Reset all settings?", L"This puts every setting of this camera back to its default, on all tabs: the picture and the sound.", L"&Reset"); },
+               [&](HWND w) { if (folder.size()) picture(w, folder + L"\\ask.bmp"); PostMessageW(w, WM_COMMAND, IDCANCEL, 0); });
+    CHECK(!yes);
+    dialogTest(L"Defaults", [&] { yes = theme::ask(nullptr, L"Defaults", L"Reset?", L"All."); }, [&](HWND w) { PostMessageW(w, WM_COMMAND, IDOK, 0); });
+    CHECK(yes);
+}
+
+// A tooltip as MonitorMage's: one thin edge all round, and the panel's own colour inside it.
+static void tipLooks(HWND top, const std::wstring &file) {
+    HWND tip = theme::tips(top);
+    TTTOOLINFOW t = {TTTOOLINFOW_V1_SIZE, TTF_TRACK | TTF_ABSOLUTE, top, 1};
+    t.lpszText = (LPWSTR)L"Takes a faint fixed pattern away.\nCover the lens first.";
+    SendMessageW(tip, TTM_ADDTOOLW, 0, (LPARAM)&t);
+    SendMessageW(tip, TTM_TRACKPOSITION, 0, MAKELPARAM(-3900, 100)), SendMessageW(tip, TTM_TRACKACTIVATE, TRUE, (LPARAM)&t);
+    UpdateWindow(tip);
+    RECT r;
+    GetWindowRect(tip, &r);
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    HDC dc = GetDC(nullptr), mem = CreateCompatibleDC(dc);
+    BITMAPINFO bi = {{sizeof bi.bmiHeader, w, h, 1, 32, BI_RGB}};
+    uint32_t *px;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&px, nullptr, 0);
+    HGDIOBJ was = SelectObject(mem, bmp);
+    CHECK(PrintWindow(tip, mem, 0));
+    GdiFlush();
+    auto is = [&](int x, int y, COLORREF c) { return (px[(h - 1 - y) * w + x] & 0xFFFFFF) == RGB(GetBValue(c), GetGValue(c), GetRValue(c)); };
+    CHECK(w > 60 && h > 20 && SendMessageW(tip, TTM_GETTIPBKCOLOR, 0, 0) == (LRESULT)theme::kSurface);
+    if (theme::on()) {
+        for (int x = w / 4; x < w * 3 / 4; x++) CHECK(is(x, 0, theme::kBorder) && is(x, 1, theme::kSurface));
+        for (int y = h / 3; y < h * 2 / 3; y++) CHECK(is(0, y, theme::kBorder) && is(1, y, theme::kSurface));
+    }
+    if (!file.empty()) {
+        const DWORD size = (DWORD)(w * h * 4);
+        BITMAPFILEHEADER f = {0x4D42, (DWORD)(sizeof f + sizeof bi.bmiHeader) + size, 0, 0, (DWORD)(sizeof f + sizeof bi.bmiHeader)};
+        if (FILE *o = _wfopen(file.c_str(), L"wb")) fwrite(&f, sizeof f, 1, o), fwrite(&bi.bmiHeader, sizeof bi.bmiHeader, 1, o), fwrite(px, size, 1, o), fclose(o);
+    }
+    SelectObject(mem, was), DeleteObject(bmp), DeleteDC(mem), ReleaseDC(nullptr, dc);
+    DestroyWindow(tip);
+}
+
 int wmain(int argc, wchar_t **argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
     HKEY own;
@@ -160,6 +245,7 @@ int wmain(int argc, wchar_t **argv) {
     ShowWindow(top, SW_SHOWNOACTIVATE);
     arranged(dlg, Panel::kColumn, Panel::kStackedHeight, true);
     explained(dlg);
+    tipLooks(top, argc > 1 ? std::wstring(argv[1]) + L"\\tip.bmp" : L"");
     soundGraph();
     HWND second = CreateDialogParamW(wc.hInstance, MAKEINTRESOURCEW(IDD_APP_PANEL), top, wideProc, 0);
     arranged(second, Panel::kWidth, Panel::kHeight);
@@ -266,6 +352,15 @@ int wmain(int argc, wchar_t **argv) {
     CHECK(s.warmth == 20 && SendMessageW(slider(L"Warmth"), TBM_GETPOS, 0, 0) == 0);
     set(L"Warmth", -7), CHECK(loadSettings(kEye) == s && panel.settings().warmth == -7);
     panel.setCamera(dlg, kEye), CHECK(SendMessageW(slider(L"Warmth"), TBM_GETPOS, 0, 0) == 20);
+    wchar_t temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    const std::wstring own2 = std::wstring(temp) + L"ps3eye-paneltest-" + std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(own2.c_str(), nullptr);
+    for (const wchar_t *v : {L"LOCALAPPDATA", L"ProgramData", L"ALLUSERSPROFILE"}) SetEnvironmentVariableW(v, own2.c_str());
+    darkTest(argc > 1 ? argv[1] : L"");
+    for (int f : {375, 60}) DeleteFileW((own2 + L"\\PS3 Eye Camera\\dark\\dark5-" + kEye + L"-320-" + std::to_wstring(f) + (f == 375 ? L"b.bin" : L".bin")).c_str());
+    DeleteFileW((own2 + L"\\PS3 Eye Camera\\dark\\bias5-" + kEye + L"-320-30.bin").c_str());
+    for (const wchar_t *d : {L"\\PS3 Eye Camera\\dark", L"\\PS3 Eye Camera", L""}) RemoveDirectoryW((own2 + d).c_str());
     DestroyWindow(top);
     RegOverridePredefKey(HKEY_CURRENT_USER, nullptr), RegOverridePredefKey(HKEY_LOCAL_MACHINE, nullptr);
     RegCloseKey(own);

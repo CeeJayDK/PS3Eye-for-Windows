@@ -64,6 +64,13 @@ static const uint8_t bridge_qvga_wide[][2] = {{0x88, 0x00}, {0x1c, 0x00}, {0x1d,
 static const uint8_t bridge_narrow[][2] = {{0x88, 0x08}, {0x8d, 0x00}, {0x8e, 0x00}, {0xc2, 0x01}, {0xc3, 0x01}};
 static const uint8_t bridge_2k[][2] = {{0x1c, 0x00}, {0x1d, 0x00}, {0x1d, 0x02}, {0x1d, 0x00}};
 
+// JPEG (Camera::squeezed), over the tables above: pixels in two at a time as in the wide ones. Blocks of 512 bytes: after a file that filled
+// its last block to the brim, the camera leaves out the start of the next one with every bigger size (1 to 4 KB; 25 lost of 480 in a still
+// picture that stayed at that size), and none was lost in 22 such files with this. 0x35 stays on through a reset of the bridge.
+enum { SQUEEZED = 512 };
+// 0x4E: how coarse, 1/16 of the standard's tables (found 1 January 2027); the chip starts with 4, and the file's head says what was used.
+static const uint8_t bridge_plain[][2] = {{0x35, 0x00}, {0xd9, 0x21}, {0xda, 0x00}, {0x4e, 0x04}};
+
 // Sensor reference current (0x4F, high half; the chip starts with 1). With that its converter can't settle in time at the fast clocks,
 // which showed as grain: 9.5 codes at 112 fps against 0.8 with 15 (measured 26 December). The slower clocks don't need it.
 static const uint8_t kUsualCurrent = 0x10, kFastCurrent = 0xF0;
@@ -74,13 +81,16 @@ struct Rate { uint16_t fps; uint8_t r11, r0d, re5; bool wide; uint8_t longer = 0
 // 40 at 640 x 480 is 50's with longer rows, and has its dark frames: a clock of its own gave yellow and blue rings around a lamp, as the
 // colours of the longer of two exposures were up to 10 % off (measured 30 December).
 // With 0x02 in 0xe5 the PLL can't give 8x: 137 and 17 fps were made with that, and it ran free at 6.8x (30 December).
-// The fast ones (wide) also need more reference current in the sensor (kFastCurrent). 150 at 640 x 480 never arrives: its rows come
-// faster than USB takes them.
+// The fast ones (wide) also need more reference current in the sensor (kFastCurrent). 150 at 640 x 480 only arrives as JPEG: its rows come
+// faster than USB takes them. 135 is its clock with longer rows; 137.4 is the last that arrives, on both cameras (31 December).
 static const Rate rate_vga[] = {
+    {Camera::kSqueezedOnly, 0x00, 0x41, 0x01, true},
+    {135, 0x00, 0x41, 0x01, true, 87},
     {120, 0x00, 0xc1, 0x04, true}, {100, 0x00, 0x41, 0x02, true}, {90, 0x00, 0x81, 0x04, true}, {75, 0x00, 0x41, 0x03}, {60, 0x00, 0x41, 0x04}, {50, 0x01, 0x41, 0x02}, {40, 0x01, 0x41, 0x02, false, 196},
     {33, 0x02, 0x41, 0x02}, {30, 0x01, 0x41, 0x04}, {25, 0x00, 0x01, 0x02}, {20, 0x04, 0x41, 0x02}, {15, 0x09, 0x81, 0x02},
     {10, 0x09, 0x41, 0x02}, {8, 0x02, 0x01, 0x02}, {5, 0x04, 0x01, 0x02}, {3, 0x06, 0x01, 0x02},
     {2, 0x09, 0x01, 0x02}};
+static const Rate rate_narrow[] = {{150, 0x00, 0x41, 0x01, true}};
 static const Rate rate_qvga[] = {
     {375, 0x00, 0x41, 0x01, true}, {300, 0x00, 0xc1, 0x04, true}, {250, 0x00, 0x41, 0x02, true}, {225, 0x00, 0x81, 0x04, true}, {187, 0x00, 0x41, 0x03}, {150, 0x00, 0x41, 0x04}, {140, 0x01, 0x81, 0x03}, {125, 0x01, 0x41, 0x02},
     {100, 0x02, 0xc1, 0x04}, {93, 0x03, 0x81, 0x02}, {75, 0x04, 0x81, 0x02}, {60, 0x04, 0xc1, 0x04},
@@ -89,6 +99,7 @@ static const Rate rate_qvga[] = {
     {7, 0x04, 0x01, 0x04}, {5, 0x06, 0x01, 0x04}, {3, 0x09, 0x01, 0x04}, {2, 0x18, 0x01, 0x02}};
 
 static const Rate &findRate(int width, int fps) {
+    if (width == Camera::kNarrow) return rate_narrow[0];
     const Rate *r = width == 640 ? rate_vga : rate_qvga;
     int n = width == 640 ? N(rate_vga) : N(rate_qvga);
     for (int i = 0; i < n - 1; i++)
@@ -99,11 +110,12 @@ int Camera::rateFor(int width, int fps) { return findRate(width, fps).fps; }
 double Camera::exactRate(int width, int fps) {
     static const int pll[] = {1, 4, 6, 8};
     const Rate &r = findRate(width, fps);
-    return (width == 640 ? 75.0 : 187.5) * pll[r.r0d >> 6] / ((r.r11 + 1) * (r.re5 + 1)) * 784 / (784 + r.longer);
+    return (width == 320 ? 187.5 : 75.0) * pll[r.r0d >> 6] / ((r.r11 + 1) * (r.re5 + 1)) * 784 / (784 + r.longer);
 }
 std::vector<int> Camera::rates(int width) {
     std::vector<int> v;
-    if (width == 640) for (const Rate &r : rate_vga) v.push_back(r.fps);
+    if (width == kNarrow) for (const Rate &r : rate_narrow) v.push_back(r.fps);
+    else if (width == 640) for (const Rate &r : rate_vga) v.push_back(r.fps);
     else for (const Rate &r : rate_qvga) v.push_back(r.fps);
     return v;
 }
@@ -150,13 +162,6 @@ static const int kQueued = 512 * 1024;
 int Camera::transferBytes = 16384;
 std::vector<Camera::TestReg> Camera::testRegs;
 
-Camera::Camera() {
-    // All buffers allocated and touched once, so streaming causes no allocations or page faults.
-    for (auto &b : buf_) b.assign(kMaxFrame, 0);
-    for (DarkOff &d : darkOff_) d.off.assign(kMaxFrame, 0);
-    xfer_.assign(kQueued, 0);
-}
-
 bool Camera::open(const std::wstring &path) {
     close();
     id_ = cameraId(path), camera_.clear();
@@ -167,7 +172,7 @@ bool Camera::open(const std::wstring &path) {
         SetLastError(error);
         return false;
     }
-    sleepDiary(id_, L"opened in " + std::to_wstring(GetTickCount64() - asked) + L" ms", false);
+    if (const ULONGLONG took = GetTickCount64() - asked; took > 1000) sleepDiary(id_, L"took " + std::to_wstring(took) + L" ms to open");
 
     USB_INTERFACE_DESCRIPTOR id;
     WINUSB_PIPE_INFORMATION pipe;
@@ -197,6 +202,7 @@ bool Camera::open(const std::wstring &path) {
         Sleep(10);
         sccbRead(0x0a); sccbRead(0x0a); sccbRead(0x0b); sccbRead(0x0b);  // probe, as the original does
         regArray(ov534_init, N(ov534_init));
+        regArray(bridge_plain, N(bridge_plain));  // a program that ended in the middle may have left it on
         setLed(true);
         sccbArray(ov772x_init, N(ov772x_init));
         regWrite(0xe0, 0x09);
@@ -227,12 +233,23 @@ bool Camera::start(int width, int fps) {
     if (!usb_) return false;
     if (camera_.empty()) recognise();
     stop();
+    if (xfer_.empty()) {  // here, as many a program makes a camera only to ask what it can do. Touched once, so streaming causes no page faults
+        for (auto &b : buf_) b.assign(kMaxFrame, 0);
+        darkOff_[0].off.assign(kMaxFrame, 0), darkOff_[1].off.assign(kMaxFrame, 0);
+        xfer_.assign(kQueued, 0);
+    }
     w_ = width == 320 ? 320 : 640;
     h_ = w_ * 3 / 4;
+    asked_ = width, parts_ = 0;
+    fps_ = findRate(width == kNarrow && !whole ? kNarrow : w_, fps).fps;
+    restart_ = false;
+    squeezed_ = wantsSqueezed(settings());
+    narrow_ = width == kNarrow && !whole && !squeezed_;  // compressed, the whole width arrives as fast, and the program gets the same part of it
+    if (w_ == 640 && fps_ == kSqueezedOnly && !narrow_ && !squeezed_) fps = 135;
     {
         std::lock_guard<std::recursive_mutex> lk(usbLock_);
         regWrite(0xe7, regRead(0xe7) & ~0x01);  // wake the sensor (see stop); it keeps its registers and needs no pause
-        const Rate &r = findRate(w_, fps);
+        const Rate &r = findRate(narrow_ ? kNarrow : w_, fps);
         if (w_ == 320) sccbArray(sensor_qvga, N(sensor_qvga));
         else sccbArray(sensor_vga, N(sensor_vga));
         if (r.wide && w_ == 320) regArray(bridge_qvga_wide, N(bridge_qvga_wide));
@@ -246,6 +263,21 @@ bool Camera::start(int width, int fps) {
             const uint8_t sensor[][2] = {{0x19, 0x00}, {0x1a, kWholeH / 2}, {0x2c, kWholeH / 2}};
             regArray(bridge, N(bridge)), sccbArray(sensor, N(sensor));
         }
+        if (narrow_) {
+            const uint8_t bridge[][2] = {{0x1c, 0x00}, {0x1d, 0x40}, {0x1d, PAYLOAD >> 10}, {0x1d, 0x00},
+                                         {0x1d, 0x01}, {0x1d, 0x0e}, {0x1d, 0x00}, {0xc0, kNarrow / 16}};  // 0x010e00 * 4 = 576 * 480
+            const uint8_t sensor[][2] = {{0x17, 0x26 + (640 - kNarrow) / 8}, {0x18, kNarrow / 4}, {0x29, kNarrow / 4}};
+            regArray(bridge, N(bridge)), sccbArray(sensor, N(sensor));
+        }
+        if (squeezed_) {
+            const int quarter = w_ * h_ / 4;
+            coarse_ = settings().compress ? 2 : 1;
+            const uint8_t bridge[][2] = {{0x88, 0x00}, {0x8d, 0x1c}, {0x8e, 0x80}, {0xc0, (uint8_t)(w_ / 16)}, {0xc1, (uint8_t)(h_ / 8)}, {0xc2, 0x0c}, {0xc3, 0x69},
+                                         {0x35, 0x02}, {0xd9, 0x10}, {0x4e, coarse_}, {0x1c, 0x00}, {0x1d, 0x40}, {0x1d, SQUEEZED >> 10}, {0x1d, SQUEEZED >> 2 & 255},
+                                         {0x1d, (uint8_t)(quarter >> 16)}, {0x1d, (uint8_t)(quarter >> 8)}, {0x1d, (uint8_t)quarter}, {0x1c, 0x0a}, {0x1d, 0x08}, {0x1d, 0x0e}};
+            regArray(bridge, N(bridge));
+            jpegOut_.assign((size_t)w_ * h_, 0), jpegRows_ = 0;
+        } else regArray(bridge_plain, N(bridge_plain));
         wide_ = r.wide;
         sccbWrite(0x11, r.r11);
         sccbWrite(0x0d, r.r0d);
@@ -254,9 +286,10 @@ bool Camera::start(int width, int fps) {
         regWrite(0xe5, r.re5);
         fps_ = r.fps;
         darkLoaded_ = loadDark(camera_, w_, fps_, dark_), darkOff_[0].key = darkOff_[1].key = ~0ull;
-        flat_.w = w_, flat_.h = h_, flat_.lines = 0, flat_.fixed.assign((size_t)w_ * h_, 0);
+        darkCodes_ = darkLoaded_ ? patternCodes(dark_) : 0;
+        flat_.w = w_, flat_.h = h_, flat_.lines = 0;
         for (int c = 0; c < 4; c++) flat_.black[0][c] = kFlatBlack[0], flat_.black[1][c] = kFlatBlack[1];
-        if (evens && !whole && loadPixels(camera_, pixels_)) spreadPixels(pixels_, w_, pixelsBy_);
+        if (std::vector<int8_t> map; evens && !whole && loadPixels(camera_, map)) spreadPixels(map, w_, pixelsBy_);
         else pixelsBy_.clear();
         usual_ = !darkLoaded_ && (dark_ = flat_, dark_.fps = fps_, usualRows(dark_));
         sccbWrite(0x0c, sccbRead(0x0c) | 0xc0);  // COM3 mirror+flip: upright as the PS3 Eye is mounted
@@ -310,7 +343,9 @@ bool Camera::start(int width, int fps) {
     began_ = GetTickCount64();
     WinUsb_ResetPipe(usb_, bulkEp_);  // libusb_clear_halt in the original
     reader_ = std::thread(&Camera::readLoop, this);
-    { std::lock_guard<std::mutex> lk(setLock_); streaming_ = true; }
+    { std::lock_guard<std::mutex> lk(setLock_); streaming_ = true; if (wantsSqueezed(wanted_) != squeezed_) restart_ = true; }
+    // Clocks of the crystal: 1500 a sample of the microphone, and a frame has 784 x 510 at 60 fps and 576 x 278 at 150.
+    tellVideo(camera_, (w_ == 320 ? 576 * 278 / 1500.0 * 150 : 784 * 510 / 1500.0 * 60) / exactRate(narrow_ ? kNarrow : w_, fps_));
     setCv_.notify_all();  // turnLoop, or the first half a second has one exposure only
     return true;
 }
@@ -389,6 +424,7 @@ std::wstring cameraFor(int entry) {
             allSure &= sure;
         }
         if (allSure || look) {
+            for (int &n : numbers) if (!isListed(n)) n += 1000;  // without an entry of its own yet it takes a free one
             const int i = entryFor(numbers, entry);
             return i < 0 ? L"" : all[i];
         }
@@ -411,14 +447,16 @@ void Camera::stop() {
     quit_ = true;
     WinUsb_AbortPipe(usb_, bulkEp_);
     reader_.join();
+    tellVideo(camera_, 0);
     const ULONGLONG ran = GetTickCount64() - began_;
-    if (dead_) sleepDiary(id_, L"broke off after " + std::to_wstring(ran / 1000) + L" s: " + (deadBy_ == WAIT_TIMEOUT ? L"it sent nothing any more" :
+    if (dead_ && !restart_) sleepDiary(id_, L"broke off after " + std::to_wstring(ran / 1000) + L" s: " + (deadBy_ == WAIT_TIMEOUT ? L"it sent nothing any more" :
                                deadBy_ == ERROR_INVALID_DATA ? L"it sent no whole picture any more" : L"unplugged, or it failed, Windows error " + std::to_wstring(deadBy_)));
     else if (ran > 3000 && !lastFrame()) sleepDiary(id_, L"sent no picture for " + std::to_wstring(ran / 1000) + L" s");
     std::lock_guard<std::recursive_mutex> lk(usbLock_);
     if (uint8_t v; dead_ && !bridgeAnswers(usb_, 0xe7, v)) return;  // no use, and half a second for each
     regWrite(0xe0, 0x09);  // stop streaming
-    if (wide_) regArray(bridge_narrow, N(bridge_narrow)), wide_ = false;  // what every other mode and driver expects
+    if (squeezed_) regArray(bridge_plain, N(bridge_plain));
+    if (wide_ || squeezed_) regArray(bridge_narrow, N(bridge_narrow)), wide_ = squeezed_ = false;  // what every other mode and driver expects
     regArray(bridge_2k, N(bridge_2k));  // as other drivers expect
     setLed(false);
     // Bit 0: sensor power-down until the next start; the microphone is not affected. Bit 1 (suspend) off: with it on, as the usual
@@ -440,7 +478,7 @@ void Camera::readLoop() {
     if (mm) AvSetMmThreadPriority(mm, AVRT_PRIORITY_CRITICAL);
     else SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     uint8_t *buf = xfer_.data();
-    const int TRANSFER_SIZE = (std::max)((int)PAYLOAD, (std::min)(transferBytes, kQueued / 2)) / PAYLOAD * PAYLOAD;  // whole payloads: scan() expects one to start each read
+    const int TRANSFER_SIZE = squeezed_ ? 2 * SQUEEZED : (std::max)((int)PAYLOAD, (std::min)(transferBytes, kQueued / 2)) / PAYLOAD * PAYLOAD;  // whole payloads: scan() expects one to start each read
     const int NUM_TRANSFERS = kQueued / TRANSFER_SIZE;
     std::vector<OVERLAPPED> ov(NUM_TRANSFERS, OVERLAPPED{});
     std::vector<char> pending(NUM_TRANSFERS, 0);
@@ -469,6 +507,7 @@ void Camera::readLoop() {
         scan(buf + i * TRANSFER_SIZE, (int)n, now.QuadPart);
         if (const ULONGLONG t = GetTickCount64(); readyId_ != seen) seen = readyId_, good = t;
         else if (t - good > kBroken) { deadBy_ = ERROR_INVALID_DATA; break; }
+        if (restart_) break;
         if (!(ok = submit(i))) deadBy_ = GetLastError();
         if (lastType_ == FIRST || lastType_ == INTER) {  // tell a row-by-row consumer how far the frame is
             std::lock_guard<std::mutex> lk(frameLock_);
@@ -524,28 +563,57 @@ int Camera::waitRows(uint64_t id, int rows, int64_t *qpc, DWORD timeoutMs) {
     return r;
 }
 
+// Narrow rows to ones of 640: the 32 missing on either side mirror what is beside them, colour for colour. Returns the bytes in data now;
+// a row that isn't whole yet waits in part_.
+int Camera::widen(const uint8_t *&data, int len) {
+    const int side = (640 - kNarrow) / 2;
+    wide640_.resize((size_t)(PAYLOAD / kNarrow + 2) * 640);
+    uint8_t *to = wide640_.data();
+    for (const uint8_t *p = data; len > 0;) {
+        const int n = (std::min)(len, kNarrow - parts_);
+        memcpy(part_ + parts_, p, n), parts_ += n, p += n, len -= n;
+        if (parts_ < kNarrow) break;
+        parts_ = 0;
+        memcpy(to + side, part_, kNarrow);
+        for (int i = 0; i < side; i++) to[i] = part_[side - i], to[side + kNarrow + i] = part_[kNarrow - 2 - i];
+        to += 640;
+    }
+    data = wide640_.data();
+    return (int)(to - data);
+}
+
 // Payloads are PAYLOAD bytes with a 12-byte UVC-style header. A frame starts when FID or PTS
 // changes and ends at EOF with exactly width*height bytes.
 void Camera::scan(const uint8_t *data, int remaining, int64_t qpc) {
     const uint32_t frameSize = (uint32_t)(w_ * h_);
     while (remaining > 0) {
-        int len = (std::min)(remaining, (int)PAYLOAD);
+        int len = (std::min)(remaining, squeezed_ ? (int)SQUEEZED : (int)PAYLOAD);
         if (data[0] != 12 || len < 12 || (data[1] & 0x40) || !(data[1] & 0x04)) {  // bad header, ERR, no PTS
             add(DISCARD, nullptr, 0, qpc);
         } else {
             uint32_t pts = data[2] | data[3] << 8 | data[4] << 16 | (uint32_t)data[5] << 24;
             int fid = data[1] & 1;
-            if (pts != lastPts_ || fid != lastFid_) {
+            const bool first = pts != lastPts_ || fid != lastFid_;
+            const uint8_t *p = data + 12;
+            int n = len - 12;
+            if (narrow_) { if (first) parts_ = 0; n = widen(p, n); }
+            if (squeezed_) {  // the rows that are done with this piece
+                if (first) jpeg_.begin(w_, h_), jpegRows_ = 0;
+                const int rows = jpeg_.feed(p, n, jpegOut_.data()), before = jpegRows_;
+                if (rows < 0) { add(DISCARD, nullptr, 0, qpc), lastPts_ = pts, lastFid_ = fid, remaining -= len, data += len; continue; }
+                p = jpegOut_.data() + (size_t)before * w_, n = (rows - before) * w_, jpegRows_ = rows;
+            }
+            if (first) {
                 if (lastType_ == INTER) add(DISCARD, nullptr, 0, qpc);  // previous frame incomplete
                 lastPts_ = pts;
                 lastFid_ = fid;
-                add(FIRST, data + 12, len - 12, qpc);
+                add(FIRST, p, n, qpc);
             } else if (data[1] & 0x02) {  // EOF
                 lastPts_ = 0;
-                if (len_ + len - 12 != frameSize) add(DISCARD, nullptr, 0, qpc);
-                else add(LAST, data + 12, len - 12, qpc);
+                if (len_ + n != frameSize) add(DISCARD, nullptr, 0, qpc);
+                else add(LAST, p, n, qpc);
             } else {
-                add(INTER, data + 12, len - 12, qpc);
+                add(INTER, p, n, qpc);
             }
         }
         remaining -= len;
@@ -577,7 +645,7 @@ void Camera::add(int type, const uint8_t *data, int len, int64_t qpc) {
             if (!fits(darkOff_[darkNow_])) {
                 darkNow_ ^= 1;
                 DarkOff &d = darkOff_[darkNow_];
-                if (!fits(d)) d.key = key, d.maps = maps, darkOffsetsFor(maps ? dark_ : flat_, key, d.off.data()), evenPixelsFor(key, d.even);
+                if (!fits(d)) d.key = key, d.maps = maps, darkOffsetsFor(maps ? dark_ : flat_, key, d.off.data(), squeezed_ && maps && darkLoaded_ ? patternLeft(darkCodes_ * darkShareOf(key & 127, false), w_) : 1), evenPixelsFor(key, d.even);
             }
             evenUse_ = darkOn_ && !pixelsBy_.empty();
         }
@@ -628,7 +696,7 @@ void Camera::add(int type, const uint8_t *data, int len, int64_t qpc) {
 // 28 December every slider for the finished picture, as LumaSharpen's, disturbed the camera. What isn't listed can't reach it.
 Settings Camera::sensorsOwn(const Settings &all) {
     static int Settings::*const kOwn[] = {&Settings::autoExposure, &Settings::exposure, &Settings::gain, &Settings::lift, &Settings::antiFlicker, &Settings::flickerSoft,
-        &Settings::keepBright, &Settings::hdr, &Settings::lowLatency, &Settings::whiteBalance, &Settings::kelvin, &Settings::red, &Settings::green, &Settings::blue, &Settings::darkFrame};
+        &Settings::keepBright, &Settings::hdr, &Settings::lowLatency, &Settings::compress, &Settings::whiteBalance, &Settings::kelvin, &Settings::red, &Settings::green, &Settings::blue, &Settings::darkFrame};
     Settings own;
     for (auto p : kOwn) own.*p = all.*p;
     return own;
@@ -641,6 +709,7 @@ void Camera::setSettings(const Settings &all) {
         if (s == wanted_) return;
         wanted_ = s;
         dirty_ = true;
+        if (streaming_ && wantsSqueezed(s) != squeezed_) restart_ = true;
     }
     setCv_.notify_all();
 }
@@ -661,7 +730,9 @@ Camera::Live Camera::live() {
     uint64_t id;
     { std::lock_guard<std::mutex> f(frameLock_); id = begunId_; }
     std::lock_guard<std::mutex> lk(setLock_);
-    return id ? shownAt(id).live : live_;
+    Live l = id ? shownAt(id).live : live_;
+    l.squeezed = squeezed_;
+    return l;
 }
 
 static uint8_t gainReg(int step) {
@@ -682,6 +753,7 @@ void Camera::stepAside() {
     std::lock_guard<std::recursive_mutex> u(usbLock_);
     sccbWrite(0x2b, (uint8_t)(std::min)(longer_ + 40 + (int)(now.QuadPart % 61), 255));  // clocks added to each row
     sccbWrite(0x2b, longer_);
+    if (squeezed_ && coarse_ < 8) regWrite(0x4e, coarse_ *= 2);  // or it is too much for this port: smaller files, until the next start
 }
 
 void Camera::controlLoop() {
@@ -1121,21 +1193,34 @@ static double wbScale(int x) { return x <= 0 ? 1 : x / 128.0; }
 // same day: 1.75).
 double darkShareOf(int step, bool boost) { return gainOf(step) * (boost ? Camera::kBlueBoost : 1) / gainOf(79); }
 
+// How strong the pattern is at the highest gain: its root mean square in codes of the picture as it arrives, in dim light.
+double patternCodes(const DarkMaps &m) {
+    double sum = 0;
+    for (int16_t v : m.fixed) sum += (double)v * v / m.fixed.size();
+    for (int16_t v : m.sliding) sum += (double)v * v / m.sliding.size();
+    return sqrt(sum) / 64 * 2.7;  // the gamma curve's slope there
+}
+
+// The share of it that compressed pictures still have: the camera's encoder drops what is weaker than its steps. The dark frames are
+// uncompressed, and with this they fit both. Measured 1 January 2027: two cameras, four modes, six gains, a dark and a lit room.
+// shortcut: for the encoder's usual steps (coarse_ 4); a weak USB port gets coarser ones, measure those if somebody has one.
+double patternLeft(double codes, int w) { return codes / (codes + (w == 640 ? 0.85 : 0.45)); }
+
 // Integer arithmetic: it runs on the reader thread at a frame start whenever gain, white balance or exposure changed
 // (doubles over 307,200 pixels cost about 2 % of a core at 75 fps with auto exposure moving the gain).
-void darkOffsetsFor(const DarkMaps &m, uint64_t key, int16_t *off) {
+void darkOffsetsFor(const DarkMaps &m, uint64_t key, int16_t *off, double left) {
     const int g = key & 127, w = m.w, h = m.h, lines = (int)(key >> 32 & 0xFFFF);
     const double sc[4] = {wbScale(key >> 16 & 255), wbScale(key >> 8 & 255), wbScale(key >> 24 & 255), wbScale(key >> 16 & 255)};  // G R / B G
     const double up = (gainOf(g) - 1) / (gainOf(79) - 1);  // the black level, between the lowest and the highest gain
     int A[4], B[4];
     for (int c = 0; c < 4; c++) {
         A[c] = (int)lround((m.black[0][c] + (m.black[1][c] - m.black[0][c]) * up) * sc[c]) - kBlackIn;
-        B[c] = (int)lround(sc[c] * darkShareOf(g, c == 2 && (key >> 7 & 1)) * 1024);
+        B[c] = (int)lround(sc[c] * darkShareOf(g, c == 2 && (key >> 7 & 1)) * left * 1024);
     }
     static const int16_t none[640] = {};
     for (int y = 0; y < h; y++) {
         const int c = (y & 1) * 2, a0 = A[c], b0 = B[c], a1 = A[c + 1], b1 = B[c + 1];
-        const int16_t *f = &m.fixed[(size_t)y * w], *s = m.lines ? &m.sliding[(size_t)((y + lines) % m.lines) * w] : none;
+        const int16_t *f = m.fixed.empty() ? none : &m.fixed[(size_t)y * w], *s = m.lines ? &m.sliding[(size_t)((y + lines) % m.lines) * w] : none;
         int16_t *o = off + (size_t)y * w;
         for (int x = 0; x < w; x += 2) {
             const int o0 = (((f[x] + s[x]) * b0 + 512) >> 10) + a0, o1 = (((f[x + 1] + s[x + 1]) * b1 + 512) >> 10) + a1;
@@ -1150,11 +1235,11 @@ void evenPixelsFor(uint64_t key, EvenPixels &e) {
     const double sc[4] = {wbScale(key >> 16 & 255), wbScale(key >> 8 & 255), wbScale(key >> 24 & 255), wbScale(key >> 16 & 255)};  // G R / B G
     for (int c = 0; c < 4; c++) {
         const double times = gainOf(g) * (c == 2 && (key >> 7 & 1) ? Camera::kBlueBoost : 1) * sc[c] / gainOf(kPixelStep);
-        e.times[c] = (int)lround(times * 2 * 256);
-        for (int i = 0; i < 256; i++) {
-            const double light = (Camera::linear((uint8_t)i) - kBlackIn) / 64.0 / times;
+        e.times[c] = (std::min)((int)lround(times * 2 * 256), 32767);
+        for (int i = 0; i < N(e.at[c]); i++) {
+            const double light = (i * 16 + 8 - kBlackIn) / 64.0 / times;
             // shortcut: over the last level as at that; there it is a hundredth of the light, which bright pictures hide.
-            const double at = i == 255 || light <= 0 ? 0 : light < kPixelLight[0] ? light / kPixelLight[0] : (std::min)(1 + log2(light / kPixelLight[0]), (double)kPixelLevels);
+            const double at = light <= 0 ? 0 : light < kPixelLight[0] ? light / kPixelLight[0] : (std::min)(1 + log2(light / kPixelLight[0]), (double)kPixelLevels);
             const int k = (std::min)((int)at, kPixelLevels - 1);
             e.at[c][i] = (uint16_t)(k << 9 | (int)lround((at - k) * 256));
         }
@@ -1178,11 +1263,56 @@ void spreadPixels(const std::vector<int8_t> &map, int w, std::vector<int8_t> &by
     }
 }
 
+// Eight 16-bit numbers, put straight into the register: written to memory first, reading them back as one waits for all of them.
+template <class F> static inline __m128i eight(F of) {
+    __m128i v = _mm_cvtsi32_si128((int)(uint16_t)of(0) | (int)((uint32_t)of(1) << 16));
+    v = _mm_insert_epi16(v, of(2), 2), v = _mm_insert_epi16(v, of(3), 3), v = _mm_insert_epi16(v, of(4), 4), v = _mm_insert_epi16(v, of(5), 5);
+    return _mm_insert_epi16(_mm_insert_epi16(v, of(6), 6), of(7), 7);
+}
+
 void evenPixels(const uint8_t *in, int from, int len, int w, const int16_t *off, const int8_t *by, const EvenPixels &e, uint8_t *out) {
+    static const int white = [] { int v = 0; while (Camera::encoded(v) < 255) v++; return v; }();  // full stays full
+    const __m128i zero = _mm_setzero_si128(), most = _mm_set1_epi16(16383);
     for (int i = 0; i < len;) {
         const int at = from + i, x = at % w, n = (std::min)(len - i, w - x), row = (at / w & 1) * 2;
-        for (int j = 0; j < n; j++, i++) {
-            const int c = row + ((x + j) & 1), v = Camera::linear(in[i]) - off[at + j], q = e.at[c][Camera::encoded(v)], f = q & 511;
+        // How bright it is there: the mean of the pixel and the two of its colour on either side, as its own value is noisy and near black
+        // that shows (at 4.6 codes of light under 5 of noise 0.45 of the pattern stayed, now 0.23). Mirrored at the ends of the row and of the packet. At an edge it is
+        // the mean of both sides; a wrong share of half a code doesn't show there.
+        short own[640], room[4 + 640 + 16], *near5 = room + 4, mean[640 + 8];  // in 1/8 codes
+        int j = 0;
+        for (; j + 8 <= n; j += 8) {
+            const __m128i v = _mm_subs_epi16(eight([&](int k) { return gammaTables.lin[in[i + j + k]]; }), _mm_loadu_si128((const __m128i *)(off + at + j)));
+            _mm_storeu_si128((__m128i *)(own + j), v), _mm_storeu_si128((__m128i *)(near5 + j), _mm_srli_epi16(_mm_min_epi16(_mm_max_epi16(v, zero), most), 3));
+        }
+        for (; j < n; j++) own[j] = (short)(std::min)(Camera::linear(in[i + j]) - off[at + j], 32767), near5[j] = (short)((std::min)((std::max)((int)own[j], 0), 16383) >> 3);
+        if (n > 8) {
+            for (int k = 1; k <= 4; k++) near5[-k] = near5[k], near5[n - 1 + k] = near5[n - 1 - k];
+            for (int j = 0; j < n; j += 8) {
+                auto get = [&](int k) { return _mm_loadu_si128((const __m128i *)(near5 + j + k)); };
+                const __m128i sum = _mm_add_epi16(_mm_add_epi16(_mm_add_epi16(get(-4), get(-2)), _mm_add_epi16(get(2), get(4))), get(0));
+                _mm_storeu_si128((__m128i *)(mean + j), _mm_mulhi_epi16(sum, _mm_set1_epi16(13107)));  // a fifth
+            }
+        } else memcpy(mean, near5, n * sizeof *mean);
+        // Eight at a time what the loop below does one by one; eyetest compares them.
+        const uint16_t *const light[2] = {e.at[row + (x & 1)], e.at[row + (~x & 1)]};
+        const __m128i times = _mm_set1_epi32((e.times[row + (x & 1)] & 0xFFFF) | (int)((uint32_t)e.times[row + (~x & 1)] << 16));
+        for (j = 0; j + 8 <= n; j += 8, i += 8) {
+            const __m128i v = _mm_loadu_si128((const __m128i *)(own + j));
+            const int8_t *p = by + (size_t)(at + j) * (kPixelLevels + 1);
+            const __m128i q = eight([&](int k) { return light[k & 1][mean[j + k] >> 1]; });
+            alignas(16) uint16_t level[8];
+            _mm_store_si128((__m128i *)level, _mm_srli_epi16(q, 9));
+            const __m128i b = eight([&](int k) { int16_t both; memcpy(&both, p + k * (kPixelLevels + 1) + level[k], 2); return both; });
+            const __m128i f = _mm_and_si128(q, _mm_set1_epi16(511)), g = _mm_sub_epi16(_mm_set1_epi16(256), f);
+            const __m128i is = _mm_add_epi16(_mm_mullo_epi16(_mm_srai_epi16(_mm_slli_epi16(b, 8), 8), g), _mm_mullo_epi16(_mm_srai_epi16(b, 8), f));  // at most 128 x 256
+            const __m128i less = _mm_add_epi16(_mm_mulhi_epi16(is, times), _mm_srli_epi16(_mm_mullo_epi16(is, times), 15));
+            const __m128i to = _mm_or_si128(_mm_subs_epi16(v, less), _mm_srli_epi16(_mm_cmpgt_epi16(v, _mm_set1_epi16((short)(white - 1))), 1));
+            alignas(16) uint16_t c[8];
+            _mm_store_si128((__m128i *)c, _mm_srli_epi16(_mm_min_epi16(_mm_max_epi16(to, zero), most), 2));
+            for (int k = 0; k < 8; k++) out[i + k] = gammaTables.enc[c[k]];
+        }
+        for (; j < n; j++, i++) {
+            const int c = row + ((x + j) & 1), v = own[j], q = v >= white ? 0 : e.at[c][mean[j] >> 1], f = q & 511;
             const int8_t *p = by + (size_t)(at + j) * (kPixelLevels + 1) + (q >> 9);
             out[i] = Camera::encoded(v - (((p[0] * (256 - f) + p[1] * f) * e.times[c] + 32768) >> 16));
         }
@@ -1194,6 +1324,7 @@ double darkWbScale(int x) { return wbScale(x); }
 bool usualRows(DarkMaps &m) {
     for (const UsualRows &u : kUsualRows) {
         if (u.width != m.w || u.fps != m.fps || m.h != m.w * 3 / 4) continue;  // the whole sensor has more rows than the tables
+        m.fixed.resize((size_t)m.w * m.h);
         for (int y = 0; y < m.h; y++) std::fill_n(&m.fixed[(size_t)y * m.w], m.w, u.rows[y]);
         return true;
     }

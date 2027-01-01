@@ -1,6 +1,7 @@
 PS3 Eye Camera for Windows 10 and 11
 by CeeJay.dk (https://ceejay.dk)
 New versions and source code: https://github.com/CeeJayDK/PS3Eye-for-Windows
+Found a bug, or have an idea? Write it here: https://github.com/CeeJayDK/PS3Eye-for-Windows/issues
 
 Makes the PlayStation 3 Eye camera (and its microphone) work in every Windows app:
 Discord, OBS, Zoom, Teams, browsers, VLC, and older 32-bit programs. It is a complete package:
@@ -44,7 +45,9 @@ and are remembered.
   Preview mode     The menu next to Preview: the resolution and frame rate this preview
                    asks for (other apps choose their own). 640 x 360 (for 16:9 screens) and
                    640 x 400 (for 16:10) show the middle of the 640 x 480 picture, as an app
-                   that asks for that gets it.
+                   that asks for that gets it. At 150 frames per second the camera compresses
+                   these pictures, as USB can't carry them otherwise. 576 x 432 and 576 x 324
+                   leave the sides out instead, and are not compressed.
   Under the picture, on every tab: how old the picture and the sound are when an app gets them,
   and how far apart. The picture's delay is half the exposure plus half a frame, the sound's is
   what Windows and Less noise need. People notice sound that is more than about 125 ms late.
@@ -76,6 +79,13 @@ CAMERA
                    more harm than good. The bright picture is always as long as a whole frame, so at
                    20 pictures a second and slower it can be so much too bright that more is lost
                    around a lamp than the darker picture gives back. A window or a dark room is fine.
+
+  Shorter exposure when something moves fast   Automatic exposure cuts the exposure to a half or a
+                   quarter while something moves so fast that it smears, and makes up for it with gain:
+                   sharper movement for more grain, 1.5 to 2.4 times as much. 1.5 seconds after the
+                   movement stops the long exposure is back. It helps most in good light at 30 to 60
+                   pictures a second. It does nothing in dim light, where the gain is already in use,
+                   nor while two exposures in turn are in use. Off at first.
 
   Low latency      For eye and motion tracking and lag measurement: automatic exposure is kept
                    under 2 ms, Light flicker and the Noise filter are off. The picture is
@@ -110,6 +120,10 @@ CAMERA
                    before the Picture tab's adjustments, which have a histogram of their own. A
                    pile at the right end is blown out. The text says how much was too bright for
                    the camera itself: lower the exposure to get that back.
+  Less USB data    For many cameras at once, or a USB port, hub or extension that can't carry so much.
+                   The camera compresses its picture to about a sixth of the data, up to a third in dim
+                   light, at every resolution and frame rate, and more if pictures still get lost. Fine
+                   detail gets a little coarser. Off is best unless pictures get lost or the picture stutters. Each camera has its own.
   Let the cameras sleep while no app uses them   Only in the settings app, and off at first. A
                    camera that nothing uses falls asleep after some seconds and uses less power;
                    its blue light stays on. An app that opens the camera or its microphone wakes it. Windows
@@ -130,8 +144,15 @@ PROCESSING
   Dark frame subtraction   Every sensor has a faint fixed pattern (stripes, specks) that shows
                    in dim light at high gain. Cover the lens completely (for example a cap of
                    foil under a cloth) and click Capture dark frames: the camera measures the
-                   pattern, for the mode the preview is in (half a minute) or for every mode, that
-                   one first (about eight minutes), and from then on it is removed. With
+                   pattern, and from then on it is removed. A window lists every mode and says
+                   whether its dark frames are saved, missing or damaged, or only bias frames are
+                   there. Tick the ones to capture, or let a button do it: Missing, All, This mode
+                   and so on. It opens with the missing ones from 15 fps up ticked and says how
+                   long that takes; the slowest modes take longer than all the others
+                   together. The ones you don't have come first, then those you capture again.
+                   Each is saved when it is done, so after a Stop only the rest is missing.
+                   With Less USB data the same dark frames are used: the camera's compression
+                   drops a part of the pattern, and the driver takes away only what is left. With
                    several PS3 Eyes each has its own; the text next to the button says which
                    camera. A camera keeps its dark frames, bias frames and number (Camera 1, Camera 2)
                    when you plug it into another USB port: a PS3 Eye has no serial number, so the
@@ -214,7 +235,7 @@ PICTURE
   Adjustments on   Turn it off for a moment to compare. The values are kept.
   Reset adjustments   Puts only these back.
   Mirror, Upside down   Flip the picture.
-  Defaults         Puts every setting back.
+  Defaults         Puts every setting of this camera back, on all tabs. It asks first.
 SOUND
   Clean up the sound   Removes noise and combines the camera's four microphones into one clear
                    sound, for every app that uses the microphone. Turn it off to give apps the
@@ -296,11 +317,14 @@ microphone, or your own names:
   Discord: User Settings > Voice & Video.
   OBS: Sources > + > Video Capture Device > PS3 Eye Camera 1 (CeeJay.dk).
   Browsers: the camera icon in the address bar, or the site's own settings.
-Number 1 and 2 are always in the list; the numbers are those of the tabs in the settings app. A
-program that asks for a camera that isn't plugged in gets no picture, not the other camera's.
+Number 1 and 2 are always in the list; the numbers are those of the tabs in the settings app. With
+more cameras, open the settings app once with all of them plugged in: that adds 3 and up (16 at most).
+A program that asks for a camera that isn't plugged in gets no picture, not the other camera's.
 "PS3Eye Camera" without a number is CL-Eye's.
-Resolutions: 640 x 480 at up to 120 frames per second, 320 x 240 at up to 375, and 640 x 360
-(16:9) or 640 x 400 (16:10), the middle of the same picture, at up to 120. A program picks one itself or lets you choose.
+Resolutions: 640 x 480 at up to 150 frames per second, 320 x 240 at up to 375, and 640 x 360
+(16:9) or 640 x 400 (16:10), the middle of the same picture. At 150 the camera compresses the
+picture; 576 x 432 and 576 x 324 (16:9), a tenth narrower, are 150 without that. 135 and 150 are a
+little grainier than 120. A program picks one itself or lets you choose.
 
 
 IF SOMETHING IS WRONG

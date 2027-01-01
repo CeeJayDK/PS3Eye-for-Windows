@@ -29,20 +29,13 @@
 #include "image.h"
 #include "settings.h"
 #include "tasks.h"
+#include "modes.h"
+#include "mfbuffers.h"
 
 // {6E2A4C63-7F3B-4E0B-9B52-3D0C2E5A9E01}: the class Frame Server creates (CustomCaptureSourceClsid).
 DEFINE_GUID(CLSID_PS3EyeMediaSource, 0x6e2a4c63, 0x7f3b, 0x4e0b, 0x9b, 0x52, 0x3d, 0x0c, 0x2e, 0x5a, 0x9e, 0x01);
 
 static std::atomic<long> g_objects{0}, g_locks{0};
-static HMODULE g_module;
-
-struct Mode { int w, fps, h = w * 3 / 4; };
-static const Mode kModes[] = {  // the DirectShow filter's list (filter.cpp); the first is the default
-    {640, 60}, {640, 75}, {640, 50}, {640, 40}, {640, 30}, {640, 15},
-    {320, 187}, {320, 150}, {320, 125}, {320, 100}, {320, 93}, {320, 75}, {320, 60}, {320, 30}, {640, 90}, {640, 33}, {320, 225},
-    {640, 120}, {640, 100}, {320, 375}, {320, 300}, {320, 250},
-    {640, 60, 360}, {640, 75, 360}, {640, 50, 360}, {640, 30, 360}, {640, 90, 360}, {640, 100, 360}, {640, 120, 360},
-    {640, 60, 400}, {640, 75, 400}, {640, 50, 400}, {640, 30, 400}, {640, 90, 400}, {640, 100, 400}, {640, 120, 400}};
 
 static HRESULT makeType(const Mode &m, const GUID &sub, IMFMediaType **out) {
     IMFMediaType *t;
@@ -338,6 +331,7 @@ HRESULT Stream::start(bool post) {
     MFGetAttributeRatio(t, MF_MT_FRAME_RATE, &num, &den);
     t->GetGUID(MF_MT_SUBTYPE, &sub);
     t->Release();
+    if (std::none_of(std::begin(kModes), std::end(kModes), [&](const Mode &m) { return m.w == (int)w && m.h == (int)h; })) return MF_E_INVALIDMEDIATYPE;
     stop();  // a restart (new media type) closes the camera first
     {
         std::lock_guard<std::mutex> lk(lock_);
@@ -384,22 +378,23 @@ void Stream::dropTokens() {
 }
 
 // Owns the camera while the stream runs: the DirectShow filter's loop (filter.cpp), delivering to MF instead.
-void Stream::run(int w, int rows, int fps, bool nv12) {  // rows: of the picture; 360 and 400 are the middle of 480
+void Stream::run(int columns, int rows, int fps, bool nv12) {  // of the picture; 360 and 400 are the middle of 480, 576 of 640
+    const int w = columns == ps3eye::Camera::kNarrow ? 640 : columns;
     DWORD task = 0;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Capture", &task);
     const int h = w * 3 / 4;
-    const ps3eye::Format fmt = nv12 ? ps3eye::Format::I420 : ps3eye::Format::YUY2;  // NV12: I420 with its chroma interleaved
-    const DWORD bytes = (DWORD)ps3eye::frameBytes(fmt, w, rows);
+    const ps3eye::Format fmt = nv12 ? ps3eye::Format::NV12 : ps3eye::Format::YUY2;
+    const DWORD bytes = (DWORD)ps3eye::frameBytes(fmt, columns, rows);
     ps3eye::Camera cam;
     ps3eye::Processor proc;
     ps3eye::FrameTasks tasks(true);  // automatic exposure / white balance, shading calibration, settings window frames
     ps3eye::SettingsWatch watch;
-    std::vector<uint8_t> chroma(nv12 ? w * rows / 2 : 0);
+    Buffers buffers(bytes);
     auto apply = [&] {
         const ps3eye::Settings s = ps3eye::loadSettings(cam.camera());
         cam.setSettings(s);
         proc.set(s);
-        proc.setLight(ps3eye::AutoControl::bandPeriod(s, w, cam.fps()), w == 320 ? 278 : 510, cam.fps());
+        proc.setLight(ps3eye::AutoControl::bandPeriod(s, columns, cam.fps()), w == 320 ? 278 : 510, cam.fps());
         uint16_t map[ps3eye::kShadeN];
         proc.setShading(ps3eye::loadShading(map, cam.camera()) ? map : nullptr);
         tasks.settingsChanged(cam.camera());
@@ -411,13 +406,13 @@ void Stream::run(int w, int rows, int fps, bool nv12) {  // rows: of the picture
         if (devs.empty() || (own == devs.end() && !camera_.empty()) || !cam.open(own == devs.end() ? devs[0] : *own)) return false;
         cam.recognise();
         cam.setSettings(ps3eye::loadSettings(cam.camera()));
-        tasks.begin(&cam, proc, cam.camera(), w, fps);
-        if (!cam.start(w, fps)) { cam.close(); return false; }
+        tasks.begin(&cam, proc, cam.camera(), columns, fps);
+        if (!cam.start(columns, fps)) { cam.close(); return false; }
         apply();
         return true;
     };
     proc.configure(w, h);
-    proc.showRows(rows);
+    proc.showRows(rows), proc.showColumns(columns);
     bool ok = false;
     for (int i = 0; i < 20 && !quit_ && !(ok = open()); i++) Sleep(100);  // WinUSB allows one handle; another app may be letting go
     if (!ok && !quit_) QueueEvent(MEError, GUID_NULL, MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED, nullptr);
@@ -452,12 +447,9 @@ void Stream::run(int w, int rows, int fps, bool nv12) {  // rows: of the picture
         while (r < h && (r = cam.waitRows(id, r + 1, &qpc, 100)) >= 0) {
             if (!buf) {
                 { std::lock_guard<std::mutex> lk(lock_); if (tokens_.empty()) continue; }
-                if (FAILED(MFCreateMemoryBuffer(bytes, &buf))) { buf = nullptr; continue; }
+                if (FAILED(buffers.get(&buf))) { buf = nullptr; continue; }
                 if (FAILED(buf->Lock(&p, nullptr, nullptr))) { buf->Release(); buf = nullptr; continue; }
-                {
-                    const ps3eye::Camera::Live now = cam.live();
-                    proc.setLift(now.total()), proc.setExposure(now.lines, now.turn, now.light, now.own, now.redTimes, now.blueTimes, now.asked());
-                }
+                ps3eye::follow(proc, cam.live());
                 proc.begin(fmt, p, false, id);
             }
             proc.rows(bayer, r);
@@ -471,12 +463,6 @@ void Stream::run(int w, int rows, int fps, bool nv12) {  // rows: of the picture
         if (!buf) { rest(); continue; }
         const bool done = r >= 0 && proc.shown() && !proc.half();
         if (!qpc) { LARGE_INTEGER q; QueryPerformanceCounter(&q); qpc = q.QuadPart; }
-        if (done && nv12) {  // I420 U plane then V plane -> NV12 UV pairs
-            const int n = w * rows / 4;
-            memcpy(chroma.data(), p + w * rows, n * 2);
-            uint8_t *uv = p + w * rows;
-            for (int i = 0; i < n; i++) uv[2 * i] = chroma[i], uv[2 * i + 1] = chroma[n + i];
-        }
         buf->Unlock();
         IMFSample *smp = nullptr;
         if (done) buf->SetCurrentLength(bytes);
@@ -544,6 +530,6 @@ STDAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void **p) {
 STDAPI DllCanUnloadNow() { return g_objects == 0 && g_locks == 0 ? S_OK : S_FALSE; }
 
 BOOL APIENTRY DllMain(HMODULE m, DWORD reason, LPVOID) {
-    if (reason == DLL_PROCESS_ATTACH) { g_module = m; DisableThreadLibraryCalls(m); }
+    if (reason == DLL_PROCESS_ATTACH) DisableThreadLibraryCalls(m);
     return TRUE;
 }

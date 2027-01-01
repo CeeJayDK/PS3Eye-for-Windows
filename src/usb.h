@@ -63,12 +63,11 @@ inline bool sleepAllowed(const std::wstring &id) {
                          L"DeviceIdleEnabled", RRF_RT_REG_DWORD, nullptr, &v, &cb) && v;
 }
 
-// A diary to learn when a camera needs replugging: %LOCALAPPDATA%\PS3 Eye Camera\usb-sleep.log, in every app that uses one. What
-// fails always, what goes well only for cameras that may sleep. The same line again is left out: apps keep trying.
-inline void sleepDiary(const std::wstring &id, const std::wstring &what, bool failed = true) {
+// A diary to learn when a camera needs replugging: %LOCALAPPDATA%\PS3 Eye Camera\usb-sleep.log, in every app that uses one. Only what
+// goes wrong, so normally nothing is written. The same line again is left out: apps keep trying.
+inline void sleepDiary(const std::wstring &id, const std::wstring &what) {
     static std::mutex lock;
     static std::wstring last;
-    if (!failed && !sleepAllowed(id)) return;
     std::lock_guard<std::mutex> lk(lock);
     wchar_t dir[MAX_PATH], exe[MAX_PATH] = L"", line[600];
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH);
@@ -82,7 +81,7 @@ inline void sleepDiary(const std::wstring &id, const std::wstring &what, bool fa
     CreateDirectoryW(folder.c_str(), nullptr);
     HANDLE f = CreateFileW((folder + L"\\usb-sleep.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
-    if (SetFilePointer(f, 0, nullptr, FILE_END) > 200000) SetFilePointer(f, 0, nullptr, FILE_BEGIN), SetEndOfFile(f);  // a few months
+    if (SetFilePointer(f, 0, nullptr, FILE_END) > 200000) SetFilePointer(f, 0, nullptr, FILE_BEGIN), SetEndOfFile(f);
     swprintf_s(line, L"%04d-%02d-%02d %02d:%02d:%02d  %.40s  %.80s  %.200s\r\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, id.c_str(), app ? app + 1 : exe, what.c_str());
     char out[1200];
     DWORD put;

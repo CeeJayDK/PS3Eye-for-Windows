@@ -13,10 +13,16 @@
 
 namespace ps3eye {
 
+// Tells the picture code how the frame that comes next was taken. Every program that makes pictures calls it before begin().
+inline void follow(Processor &p, const Camera::Live &now) {
+    p.setLift(now.total()), p.setSqueezed(now.squeezed);
+    p.setExposure(now.lines, now.turn, now.light, now.own, now.redTimes, now.blueTimes, now.asked());
+}
+
 namespace preview {
 constexpr wchar_t kMapping[] = L"Local\\PS3EyeCameraPreview";  // made by the settings window
 constexpr wchar_t kEvent[] = L"Local\\PS3EyeCameraPreviewFrame";
-constexpr uint32_t kMagic = 0x42455950;  // changes with the layout, so an older filter still loaded in an app writes nothing
+constexpr uint32_t kMagic = 0x42455951;  // changes with the layout, so an older filter still loaded in an app writes nothing
 constexpr int kMaxW = 640, kMaxH = 480;
 struct Header {
     uint32_t magic, capacity;   // set by the reader: bytes of frame data after the header
@@ -30,6 +36,7 @@ struct Header {
     float lift, reserve;        // Camera::Live
     int32_t lines, turn;
     float light, own, redTimes, blueTimes;
+    int32_t squeezed;
 };
 constexpr DWORD kSize = sizeof(Header) + kMaxW * kMaxH;
 }
@@ -55,10 +62,12 @@ public:
     // Waits up to timeoutMs for a new frame; copies it into out (w*h raw Bayer).
     // live: the streaming app's exposure, gain and white balance (green 0: unknown).
     bool read(std::vector<uint8_t> &out, int &w, int &h, int &fps, std::wstring &app, Camera::Live &live, DWORD timeoutMs);
+    bool narrow() const { return narrow_; }  // Camera::kNarrow
     uint64_t id() const { return (uint32_t)lastSeq_ / 2; }  // of the frame just read: counts the app's frames
 private:
     HANDLE map_ = nullptr, event_ = nullptr;
     preview::Header *hdr_ = nullptr;
+    bool narrow_ = false;
     LONG lastSeq_ = 0;
     int lastTurn_ = 0;
     bool same_ = false;  // as BothKinds
@@ -67,6 +76,17 @@ private:
 // Average luminance and colour statistics of a raw frame's middle, for tests and the app.
 struct RawStats { double y, clipped, logR, logB; int top, peak; double both; int peaks[3]; double dim; float over[256]; };  // over: how much of the picture has a colour of this raw code or more;  // dim: y with nothing counted as brighter than half; top: 0.2 % of the raw frame is brighter; peak: 0.05 %; both: two colours are blown out there; peaks: of green, red, blue
 RawStats rawStats(const uint8_t *bayer, int w, int h, const uint8_t (*lift)[4096] = nullptr);  // lift: Processor::liftCurve for green, red and blue, without one 1; the rest is of the raw frame
+
+// How fast things move, from one raw frame to the next made with the same exposure and gain: means of 8 x 8 pixels (4 x 4 at 320 x 240),
+// windows of 8 x 6 of those, each looked for up to 8 further. What only changes its brightness (a screen, a lamp) fits no better elsewhere.
+class Motion {
+public:
+    double frame(const uint8_t *bayer, int w, int h, int made);  // cells a frame, of the fastest thing that several windows agree on; -1: nothing to compare with. made: what the exposure and gain were
+private:
+    static constexpr int kW = 80, kH = 60, kFar = 8, kAgree = 6;
+    std::vector<uint8_t> was_;
+    int made_ = -1;
+};
 
 // Our automatic exposure and gain (with anti-flicker: whole cycles of mains-powered light) and white balance (gains that make
 // near-grey parts of the picture grey), from raw frame statistics. The sensor's own white balance does nothing in raw Bayer
@@ -112,6 +132,8 @@ private:
     bool gliding_ = false;             // small corrections are made in small steps until it is hit, not in one that shows
     double extra_ = 1;                 // times more light than exposure_, as the scene has nothing that blows out
     bool vain_ = false;               // something is over white, but two exposures would not help
+    Motion motion_;
+    int quick_ = 1, wasQuick_ = 1, still_ = 0;  // the exposure is shortened this many times (1, 2 or 4) as something moves; frames since it last had to be
     int blown_ = 0;                    // frames in a row with large parts blown out: one alone is a flash
     double most_ = 0;                  // the most lines x gain the sensor may use now
     double r_ = 100, g_ = 128, b_ = 200;  // white balance gains, as found so far
@@ -127,16 +149,20 @@ private:
 };
 
 // Dark frame capture, lens covered: the mean raw frame at gain 0 and gain 63, at the longest exposure automatic uses (at 640x480
-// 75 fps part of the pattern changes with the exposure, and automatic exposure raises the gain only once it is there). For one
-// mode (about half a minute), or with `all` that mode first and then every mode apps are offered (15 seconds each), large
-// pictures before small and fast before slow. progress about every 16 frames; return false to stop.
+// 75 fps part of the pattern changes with the exposure, and automatic exposure raises the gain only once it is there). A
+// mode is saved as soon as it is done. progress several times a second; return false to stop.
 enum DarkResult { kDarkDone, kDarkTooBright, kDarkFailed, kDarkStopped, kDarkTooDark, kDarkUnsteady, kDarkUneven };  // the last three: capturePixels
 void splitDark(const std::vector<std::vector<float>> &maps, const std::vector<int> &exposures, int lines, DarkMaps &m);  // fills m.fixed, m.sliding
-extern const std::vector<std::pair<int, int>> kDarkModes;  // width, fps: what apps are offered
-bool biasWanted(const std::wstring &camera);               // some mode has neither dark nor bias frames
+typedef std::pair<int, int> DarkMode;       // width, fps
+typedef std::vector<DarkMode> DarkModes;
+DarkModes darkModes();                      // every one: large pictures before small, fast before slow
+DarkMode darkMode(int width, int fps);      // the one whose dark frames this mode uses
+void darkOrder(const std::wstring &camera, DarkModes &modes, DarkMode now);  // those without dark frames first; of either, `now` first
+double darkSeconds(const DarkModes &modes);  // about how long they take
+DarkModes biasModes(const std::wstring &camera);  // what apps are offered and has neither dark nor bias frames
 struct DarkProgress { int percent, width, fps, mode, modes; };  // mode: the how manieth of modes, from 1
-int captureDark(Camera &cam, int width, int fps, bool all, const std::function<bool(const DarkProgress &)> &progress, bool bias = false);
-// With `bias` (and `all`: only the modes that have nothing yet) the lens may stay open: about 5 seconds a mode at 1 and 5 rows of exposure, for what the electronics add. biasMap makes
+int captureDark(Camera &cam, const DarkModes &modes, const std::function<bool(const DarkProgress &)> &progress, bool bias = false);
+// With `bias` the lens may stay open: about 5 seconds a mode at 1 and 5 rows of exposure, for what the electronics add. biasMap makes
 // m.fixed of it: a, b the mean of either half of the frames at 1 row, c of half as many at 5 rows. The light, a quarter of what the
 // 4 rows more brought, is taken out, and so is what the two halves show to be chance. pixels: false for rows and columns only.
 bool biasMap(const std::vector<float> &a, const std::vector<float> &b, const std::vector<float> &c, bool pixels, DarkMaps &m);  // false: too bright

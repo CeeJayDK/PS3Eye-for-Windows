@@ -8,27 +8,19 @@
 #include <vidcap.h>
 #include <math.h>
 #include <avrt.h>
+#include <algorithm>
 #include <memory>
 #include "ps3eye.h"
 #include "image.h"
 #include "tasks.h"
 #include "ui.h"
 #include "names.h"
+#include "modes.h"
 
-// One camera per CLSID, in the order of kEntries: {6E2A4C61-7F3B-4E0B-9B52-3D0C2E5A9E01} and {6E2A4C65-...}
+// One camera per CLSID, as ps3eye::entryClass: {6E2A4C61-7F3B-4E0B-9B52-3D0C2E5A9E01}, {6E2A4C65-...}, {6E2A4C80-...} and so on
 DEFINE_GUID(CLSID_PS3EyeCamera, 0x6e2a4c61, 0x7f3b, 0x4e0b, 0x9b, 0x52, 0x3d, 0x0c, 0x2e, 0x5a, 0x9e, 0x01);
-DEFINE_GUID(CLSID_PS3EyeCamera2, 0x6e2a4c65, 0x7f3b, 0x4e0b, 0x9b, 0x52, 0x3d, 0x0c, 0x2e, 0x5a, 0x9e, 0x01);
-static const CLSID *const kCameras[ps3eye::kListed] = {&CLSID_PS3EyeCamera, &CLSID_PS3EyeCamera2};
+template <int N> const CLSID kCamera = {N > 2 ? 0x6e2a4c80ul + N - 3 : N > 1 ? 0x6e2a4c65ul : 0x6e2a4c61ul, 0x7f3b, 0x4e0b, {0x9b, 0x52, 0x3d, 0x0c, 0x2e, 0x5a, 0x9e, 0x01}};
 
-struct Mode { int w, fps, h = w * 3 / 4; };
-static const Mode kModes[] = {  // first one is the default
-    {640, 60}, {640, 75}, {640, 50}, {640, 40}, {640, 30}, {640, 15},
-    {320, 187}, {320, 150}, {320, 125}, {320, 100}, {320, 93}, {320, 75}, {320, 60}, {320, 30}, {640, 90}, {640, 33}, {320, 225},
-    {640, 120}, {640, 100}, {320, 375}, {320, 300}, {320, 250},
-    // 16:9, the middle of the same picture: the sensor is no faster with fewer rows, but it is ready 60 of its 510 rows earlier.
-    {640, 60, 360}, {640, 75, 360}, {640, 50, 360}, {640, 30, 360}, {640, 90, 360}, {640, 100, 360}, {640, 120, 360},
-    // 16:10 (30 December). New modes go at the end: programs remember a mode by its place in the list.
-    {640, 60, 400}, {640, 75, 400}, {640, 50, 400}, {640, 30, 400}, {640, 90, 400}, {640, 100, 400}, {640, 120, 400}};
 static const int kNumModes = sizeof kModes / sizeof kModes[0];
 
 // Each mode in each format: RGB24 first (what older apps take by default); Chromium prefers I420.
@@ -57,7 +49,7 @@ static void makeType(CMediaType *mt, int i) {
 
 // Camera, picture processing and control state shared by the filter (controls) and its pin.
 struct Shared {
-    int entry = 1;  // of the DirectShow list (kEntries)
+    int entry = 1;  // of the DirectShow list (entryFor)
     std::mutex lock;  // open/close/start
     ps3eye::Camera cam;
     ps3eye::Processor proc;
@@ -102,7 +94,7 @@ public:
             return -1;
         auto *v = (VIDEOINFOHEADER *)mt->Format();
         int w = v->bmiHeader.biWidth, h = v->bmiHeader.biHeight;
-        if (!((w == 640 && (abs(h) == 480 || abs(h) == 400 || abs(h) == 360)) || (w == 320 && abs(h) == 240))) return -1;
+        if (std::none_of(std::begin(kModes), std::end(kModes), [&](const Mode &m) { return m.w == w && m.h == abs(h); })) return -1;
         for (int f = 0; f < 3; f++)
             if (*mt->Subtype() == *kSubtypes[f] && v->bmiHeader.biCompression == kCompression[f] &&
                 v->bmiHeader.biBitCount == kBits[f] && (f == 0 || h > 0))  // YUV is always top-down
@@ -123,18 +115,18 @@ public:
     // Streaming: the worker thread owns the camera between pause/run and stop.
     HRESULT OnThreadCreate() override {
         auto *v = (VIDEOINFOHEADER *)m_mt.Format();
-        w_ = v->bmiHeader.biWidth;
+        columns_ = v->bmiHeader.biWidth, w_ = columns_ == ps3eye::Camera::kNarrow ? 640 : columns_;
         const int rows = abs(v->bmiHeader.biHeight);  // shown
         h_ = w_ * 3 / 4;
         bottomUp_ = v->bmiHeader.biHeight > 0;
         format_ = kFormats[formatOf(&m_mt)];
-        bytes_ = ps3eye::frameBytes(format_, w_, rows);
+        bytes_ = ps3eye::frameBytes(format_, columns_, rows);
         fps_ = v->AvgTimePerFrame > 0 ? (int)((10000000 + v->AvgTimePerFrame / 2) / v->AvgTimePerFrame) : 60;
         DWORD task = 0;
         mmcss_ = AvSetMmThreadCharacteristicsW(L"Capture", &task);
         watch_ = std::make_unique<ps3eye::SettingsWatch>();
         sh_.proc.configure(w_, h_);
-        sh_.proc.showRows(rows);
+        sh_.proc.showRows(rows), sh_.proc.showColumns(columns_);
         // WinUSB allows one open handle; an app reopening the camera may still be releasing it.
         for (int i = 0; !openCamera(); i++) {
             if (i == 20) { OnThreadDestroy(); return VFW_E_NO_CAPTURE_HARDWARE; }
@@ -159,7 +151,7 @@ public:
     HRESULT FillBuffer(IMediaSample *) override { return E_UNEXPECTED; }  // unused: see loop below
 
     void setLight(const ps3eye::Settings &s) {  // the light bands to remove, for this mode
-        sh_.proc.setLight(ps3eye::AutoControl::bandPeriod(s, w_, sh_.fps), w_ == 320 ? 278 : 510, sh_.fps);
+        sh_.proc.setLight(ps3eye::AutoControl::bandPeriod(s, columns_, sh_.fps), w_ == 320 ? 278 : 510, sh_.fps);
     }
 
     void loadSettings() {  // of the camera that is open
@@ -181,8 +173,8 @@ public:
         sh_.cam.recognise();
         sh_.opened(sh_.cam.camera());
         loadSettings();
-        tasks_.begin(&sh_.cam, sh_.proc, sh_.camera(), w_, fps_);
-        if (!sh_.cam.start(w_, fps_)) { sh_.cam.close(); return false; }
+        tasks_.begin(&sh_.cam, sh_.proc, sh_.camera(), columns_, fps_);
+        if (!sh_.cam.start(columns_, fps_)) { sh_.cam.close(); return false; }
         sh_.width = w_, sh_.fps = sh_.cam.fps();
         frameTime_ = 10000000 / sh_.fps;
         setLight(ps3eye::loadSettings(sh_.camera()));  // the rate may be another than asked for
@@ -218,13 +210,9 @@ public:
                 IMediaSample *s;
                 if (FAILED(GetDeliveryBuffer(&s, nullptr, nullptr, 0))) { Sleep(1); continue; }
                 BYTE *p;
-                s->GetPointer(&p);
-                if (s->GetSize() < bytes_) { s->Release(); continue; }
+                if (FAILED(s->GetPointer(&p)) || s->GetSize() < bytes_) { s->Release(); continue; }
                 // Process rows while the frame arrives, so it is ready just after its last row.
-                {
-                    const ps3eye::Camera::Live now = sh_.cam.live();
-                    sh_.proc.setLift(now.total()), sh_.proc.setExposure(now.lines, now.turn, now.light, now.own, now.redTimes, now.blueTimes, now.asked());
-                }
+                ps3eye::follow(sh_.proc, sh_.cam.live());
                 sh_.proc.begin(format_, p, bottomUp_, id);
                 int64_t qpc = 0;
                 int r = 0;
@@ -241,11 +229,15 @@ public:
                 s->SetDiscontinuity(first_);
                 first_ = false;
                 // Stream time when the frame's last USB transfer (that the picture needs) completed.
+                // Before the graph runs there is no stream time: that picture would come out as due when the PC's uptime has passed
+                // once more, and a renderer that keeps to the times (Windows' own do) waits for it.
                 CRefTime now;
-                if (SUCCEEDED(m_pFilter->StreamTime(now))) {
+                FILTER_STATE state;
+                if (SUCCEEDED(m_pFilter->GetState(0, &state)) && state == State_Running && SUCCEEDED(m_pFilter->StreamTime(now))) {
                     LARGE_INTEGER q;
                     QueryPerformanceCounter(&q);
-                    REFERENCE_TIME start = now.m_time - (q.QuadPart - qpc) * 10000000 / qpf_.QuadPart;
+                    // 2 ms later than that: the finished picture is here 0.5 ms after its last row, and Windows' VMR-9 leaves out most that are late.
+                    REFERENCE_TIME start = now.m_time - (q.QuadPart - qpc) * 10000000 / qpf_.QuadPart + 20000;
                     REFERENCE_TIME end = start + frameTime_;
                     s->SetTime(&start, &end);
                 } else {
@@ -331,7 +323,7 @@ private:
     ps3eye::FrameTasks tasks_{true};  // shading calibration, frames for the settings window
     HANDLE mmcss_ = nullptr;
     Format format_ = Format::RGB24;
-    int w_ = 640, h_ = 480, fps_ = 60, bytes_ = 0;
+    int w_ = 640, h_ = 480, fps_ = 60, bytes_ = 0, columns_ = 640;  // columns_: shown
     bool bottomUp_ = true, fixed_ = false, first_ = true;
     REFERENCE_TIME frameTime_ = 0;
     LARGE_INTEGER qpf_ = {};
@@ -454,7 +446,7 @@ private:
 class EyeFilter : public CSource, public IKsTopologyInfo, public ISpecifyPropertyPages, public IPS3EyeWhich {
 public:
     template <int entry> static CUnknown *WINAPI Create(LPUNKNOWN outer, HRESULT *hr) {
-        auto *f = new EyeFilter(outer, hr, entry);
+        auto *f = new EyeFilter(outer, hr, entry, kCamera<entry>);
         if (FAILED(*hr)) { delete f; return nullptr; }
         return f;
     }
@@ -516,34 +508,39 @@ public:
     STDMETHODIMP Camera(wchar_t *id, int size) override { return wcscpy_s(id, size, sh_.camera().c_str()) ? E_FAIL : S_OK; }  // for the settings page
 
 private:
-    EyeFilter(LPUNKNOWN outer, HRESULT *hr, int entry) : CSource(L"PS3 Eye Camera", outer, *kCameras[entry - 1]) {
+    EyeFilter(LPUNKNOWN outer, HRESULT *hr, int entry, const CLSID &id) : CSource(L"PS3 Eye Camera", outer, id) {
         sh_.entry = entry;
         new EyePin(hr, this, sh_);  // the pin adds itself to the filter, which deletes it
     }
     Shared sh_;
 };
 
-CFactoryTemplate g_Templates[] = {{ps3eye::kEntries[0], kCameras[0], EyeFilter::Create<1>, nullptr, nullptr},
-                                  {ps3eye::kEntries[1], kCameras[1], EyeFilter::Create<2>, nullptr, nullptr},
+#define ENTRY(n) {L"PS3 Eye Camera " L## #n, &kCamera<n>, EyeFilter::Create<n>, nullptr, nullptr}
+CFactoryTemplate g_Templates[] = {{L"PS3 Eye Camera", &kCamera<1>, EyeFilter::Create<1>, nullptr, nullptr},
+                                  ENTRY(2), ENTRY(3), ENTRY(4), ENTRY(5), ENTRY(6), ENTRY(7), ENTRY(8), ENTRY(9), ENTRY(10), ENTRY(11), ENTRY(12), ENTRY(13), ENTRY(14), ENTRY(15), ENTRY(16),
                                   {L"PS3 Eye Camera settings", &CLSID_PS3EyeSettingsPage, CreateSettingsPage, nullptr, nullptr}};
-int g_cTemplates = 3;
+#undef ENTRY
+int g_cTemplates = sizeof g_Templates / sizeof g_Templates[0];
+static_assert(sizeof g_Templates / sizeof g_Templates[0] == ps3eye::kListed + 1);
 
 static HRESULT registerCategory(bool add) {
     HRESULT hr = CoInitialize(nullptr);
     bool uninit = SUCCEEDED(hr);
     IFilterMapper2 *fm = nullptr;
     hr = CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER, IID_IFilterMapper2, (void **)&fm);
-    for (int i = 0; fm && i < ps3eye::kListed && SUCCEEDED(hr); i++) {
+    for (int i = ps3eye::kAlways + 1; !add && i <= ps3eye::kListed; i++) ps3eye::nameEntry(i, L"");
+    for (int i = 0; fm && i < ps3eye::kAlways && SUCCEEDED(hr); i++) {
+        const std::wstring key = ps3eye::entryKey(i + 1);
         if (add) {
             REGPINTYPES types[3] = {{&MEDIATYPE_Video, kSubtypes[0]}, {&MEDIATYPE_Video, kSubtypes[1]}, {&MEDIATYPE_Video, kSubtypes[2]}};
             REGFILTERPINS2 pin = {REG_PINFLAG_B_OUTPUT, 1, 3, types, 0, nullptr, &PIN_CATEGORY_CAPTURE};
             REGFILTER2 rf = {2, MERIT_DO_NOT_USE};
             rf.cPins2 = 1;
             rf.rgPins2 = &pin;
-            hr = fm->RegisterFilter(*kCameras[i], ps3eye::usualName(i + 1).c_str(), nullptr, &CLSID_VideoInputDeviceCategory, ps3eye::kEntries[i], &rf);
+            hr = fm->RegisterFilter(*g_Templates[i].m_ClsID, ps3eye::usualName(i + 1).c_str(), nullptr, &CLSID_VideoInputDeviceCategory, key.c_str(), &rf);
         } else {
             ps3eye::nameEntry(i + 1, L"");  // this user's own name for it, else the entry stays
-            hr = fm->UnregisterFilter(&CLSID_VideoInputDeviceCategory, ps3eye::kEntries[i], *kCameras[i]);
+            hr = fm->UnregisterFilter(&CLSID_VideoInputDeviceCategory, key.c_str(), *g_Templates[i].m_ClsID);
             if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) hr = S_OK;
         }
     }

@@ -6,9 +6,11 @@
 #include "shading-default.h"
 #include "usb.h"
 #include <cfgmgr32.h>
+#include <compressapi.h>
 #include <map>
 #include <mutex>
 #pragma comment(lib, "cfgmgr32.lib")
+#pragma comment(lib, "cabinet.lib")
 
 namespace ps3eye {
 
@@ -47,7 +49,7 @@ static HKEY mirror() {
 
 #define F(n, lo, hi) {L## #n, &Settings::n, lo, hi}
 const Field kFields[] = {
-    F(autoExposure, 0, 1), {L"exposureLines", &Settings::exposure, 0, 508}, {L"gainStep", &Settings::gain, 0, 79}, F(lift, 100, 775), F(keepBright, 0, 1), F(hdr, 0, 1), F(antiFlicker, 0, 3), F(flickerSoft, 0, 1), F(flickerTube, 0, 1), F(lowLatency, 0, 1), F(whiteBalance, 0, 2), F(kelvin, 2000, 10000),
+    F(autoExposure, 0, 1), {L"exposureLines", &Settings::exposure, 0, 508}, {L"gainStep", &Settings::gain, 0, 79}, F(lift, 100, 775), F(keepBright, 0, 1), F(hdr, 0, 1), F(quick, 0, 1), F(antiFlicker, 0, 3), F(flickerSoft, 0, 1), F(flickerTube, 0, 1), F(lowLatency, 0, 1), F(compress, 0, 1), F(whiteBalance, 0, 2), F(kelvin, 2000, 10000),
     F(red, 0, 255), F(green, 0, 255), F(blue, 0, 444), F(wbSpeed, 1, 100),
     F(adjust, 0, 1), F(brightness, -100, 100), F(tone, 0, 200), F(autoLevels, 0, 1), F(blackPoint, 0, 120), F(whitePoint, 135, 255), F(contrast, 0, 200), F(pivot, 20, 80), F(shadows, -100, 100), F(highlights, -100, 100),
     F(warmth, -50, 50), F(tint, -50, 50), F(gamma, 50, 200), F(saturation, 0, 300), F(vibrance, -100, 100), F(demosaic, 0, 1), F(sharpen, 0, 3), F(sharpness, 10, 300), F(sharpLimit, 5, 200), F(hue, -180, 180),
@@ -135,15 +137,16 @@ static bool query(const wchar_t *name, DWORD type, void *data, DWORD size) {
 }
 
 static void store(const wchar_t *name, DWORD type, const void *data, DWORD size, bool mirrored = true) {
-    HKEY k;
-    if (!RegCreateKeyExW(root(), kKey, 0, nullptr, 0, KEY_SET_VALUE | kView, nullptr, &k, nullptr)) {
-        RegSetValueExW(k, name, 0, type, (const BYTE *)data, size);
+    auto put = [&](HKEY k) {  // only what changed: each write ends up on the disk, and wakes all that watch the settings
+        std::vector<BYTE> is(size);
+        DWORD was, cb = size;
+        if (RegQueryValueExW(k, name, nullptr, &was, is.data(), &cb) || was != type || cb != size || memcmp(is.data(), data, size))
+            RegSetValueExW(k, name, 0, type, (const BYTE *)data, size);
         RegCloseKey(k);
-    }
-    if (HKEY m = mirrored ? mirror() : nullptr) {
-        RegSetValueExW(m, name, 0, type, (const BYTE *)data, size);
-        RegCloseKey(m);
-    }
+    };
+    HKEY k;
+    if (!RegCreateKeyExW(root(), kKey, 0, nullptr, 0, KEY_SET_VALUE | KEY_QUERY_VALUE | kView, nullptr, &k, nullptr)) put(k);
+    if (HKEY m = mirrored ? mirror() : nullptr) put(m);
 }
 
 static bool savedShading(uint16_t map[kShadeN], const std::wstring &camera) {
@@ -174,13 +177,50 @@ static std::wstring darkFolder(bool sharedCopy = shared()) {
 }
 
 struct DarkHeader { uint32_t magic, w, h, fps, lines; int16_t black[2][4]; };
-static const uint32_t kDarkMagic = 0x4B445350;  // "PSDK"
+static const uint32_t kDarkMagic = 0x4B445350, kDarkPacked = 0x50445350;  // "PSDK": plain 16-bit numbers, until 1.2.76; "PSDP": packed
+// A map is mostly chance: its values are off by half a code, so a quarter of a code at the highest gain (and less at any other) is fine enough.
+// What is left no code gets smaller than Windows' own does: on 46 real files PNG, LZMS and the entropy came within 4 % of each other.
+static const int kDarkStep = 16;
+
+static std::vector<uint8_t> packed(const void *data, size_t n) {  // empty: failed
+    COMPRESSOR_HANDLE c;
+    std::vector<uint8_t> out(n + n / 8 + 4096);
+    SIZE_T got = 0;
+    if (!CreateCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &c)) return {};
+    out.resize(Compress(c, data, n, out.data(), out.size(), &got) ? got : 0);
+    CloseCompressor(c);
+    return out;
+}
+
+static bool unpacked(const uint8_t *data, size_t size, void *out, size_t n) {  // false: not exactly n bytes
+    DECOMPRESSOR_HANDLE d;
+    SIZE_T got = 0;
+    if (!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &d)) return false;
+    const bool ok = Decompress(d, data, size, out, n, &got) && got == n;
+    CloseDecompressor(d);
+    return ok;
+}
+
+// All of a file, which is closed again at once: whoever saves it meanwhile can't put the new one in place while it is open. Empty: none, or too large.
+static std::vector<uint8_t> wholeFile(const std::wstring &path) {
+    std::vector<uint8_t> v;
+    if (path.empty() || path[0] == L'\\') return v;  // no folder
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return v;
+    LARGE_INTEGER size;
+    DWORD got = 0;
+    if (GetFileSizeEx(f, &size) && size.QuadPart < 4 << 20) v.resize((size_t)size.QuadPart);
+    if (!ReadFile(f, v.data(), (DWORD)v.size(), &got, nullptr)) got = 0;
+    CloseHandle(f);
+    v.resize(got);
+    return v;
+}
 
 // 5: as 4 (gamma undone, black level raised, fixed and sliding pattern apart), with 4 KB packets. Older maps (dark-* to dark4-*) don't fit and are ignored.
 static const wchar_t kDarkName[] = L"\\dark5-", kBiasName[] = L"\\bias5-";
 
 // The fast modes got another reference current on 26 December (kFastCurrent), and with it another pattern: "b".
-int darkRate(int w, int fps) { return w == 640 && fps == 40 ? 50 : w == 320 && fps == 93 ? 90 : fps; }  // 93 was called 90 until 30 December
+int darkRate(int w, int fps) { return w == 640 && fps == 40 ? 50 : w == 640 && fps == 150 ? 135 : w == 320 && fps == 93 ? 90 : fps; }  // 93 was called 90 until 30 December; 150 (Camera::kNarrow) has 135's clock
 static std::wstring darkName(const std::wstring &camera, int w, int fps, bool bias) {
     fps = darkRate(w, fps);
     return (bias ? kBiasName : kDarkName) + camera + L"-" + std::to_wstring(w) + L"-" + std::to_wstring(fps) + (fps >= (w == 640 ? 90 : 225) ? L"b.bin" : L".bin");
@@ -191,31 +231,36 @@ static std::wstring darkFile(const std::wstring &camera, int w, int fps, bool bi
 }
 
 static bool loadMap(const std::wstring &camera, int w, int fps, bool bias, DarkMaps &m) {
-    std::wstring path = darkFile(camera, w, fps, bias);
-    if (path.empty()) return false;
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
+    const std::vector<uint8_t> file = wholeFile(darkFile(camera, w, fps, bias));
     DarkHeader hd = {};
-    DWORD got = 0;
+    if (file.size() < sizeof hd) return false;
+    memcpy(&hd, file.data(), sizeof hd);
     const int h = w * 3 / 4, n = w * h;
-    bool ok = ReadFile(f, &hd, sizeof hd, &got, nullptr) && got == sizeof hd && hd.magic == kDarkMagic &&
-              (int)hd.w == w && (int)hd.h == h && (int)hd.fps == darkRate(w, fps) && (!hd.lines || (hd.lines >= (uint32_t)h && hd.lines <= 1024));  // untrusted: everything checked
-    if (ok) {
-        const DWORD sb = hd.lines * w * 2;
-        m.fixed.resize(n), m.sliding.resize(sb / 2);
-        ok = ReadFile(f, m.fixed.data(), n * 2, &got, nullptr) && got == (DWORD)n * 2 &&
-             (!sb || (ReadFile(f, m.sliding.data(), sb, &got, nullptr) && got == sb));
-        m.camera = camera, m.w = w, m.h = h, m.fps = fps, m.lines = hd.lines, m.bias = bias;
-        memcpy(m.black, hd.black, sizeof m.black);
+    if ((hd.magic != kDarkMagic && hd.magic != kDarkPacked) || (int)hd.w != w || (int)hd.h != h || darkRate(w, hd.fps) != darkRate(w, fps) ||
+        (hd.lines && (hd.lines < (uint32_t)h || hd.lines > 1024))) return false;  // untrusted: everything checked
+    const size_t all = n + hd.lines * w, size = file.size() - sizeof hd;
+    const uint8_t *data = file.data() + sizeof hd;
+    m.fixed.resize(n), m.sliding.resize(all - n);
+    if (hd.magic == kDarkPacked) {
+        std::vector<uint8_t> z(all * 2);  // as saveDark makes them
+        if (!unpacked(data, size, z.data(), z.size())) return false;
+        auto value = [&](size_t i) { const int v = z[i] | z[all + i] << 8; return (int16_t)(((v >> 1) ^ -(v & 1)) * kDarkStep); };
+        for (size_t i = 0; i < (size_t)n; i++) m.fixed[i] = value(i);
+        for (size_t i = n; i < all; i++) m.sliding[i - n] = value(i);
+    } else {
+        if (size < all * 2) return false;
+        memcpy(m.fixed.data(), data, n * 2);
+        if (all > (size_t)n) memcpy(m.sliding.data(), data + n * 2, (all - n) * 2);
     }
-    CloseHandle(f);
-    return ok;
+    m.camera = camera, m.w = w, m.h = h, m.fps = fps, m.lines = hd.lines, m.bias = bias;
+    memcpy(m.black, hd.black, sizeof m.black);
+    return true;
 }
 
 // Dark frames captured before 28 December can have a wrong black level at 375 fps (9 or 14 instead of 18), which made the picture blue.
 // Their pattern is right, and at 300 fps black is the same within a code (measured 30 December).
+static bool fits(const DarkMaps &d) { return std::all_of(d.black[0], d.black[0] + 4, darkFits); }
 bool loadDark(const std::wstring &camera, int w, int fps, DarkMaps &m) {
-    auto fits = [](const DarkMaps &d) { return std::all_of(d.black[0], d.black[0] + 4, darkFits); };
     if (loadMap(camera, w, fps, false, m)) {
         if (fits(m)) return true;
         if (DarkMaps o; w == 320 && fps == 375 && loadMap(camera, 320, 300, false, o) && fits(o)) { memcpy(m.black, o.black, sizeof m.black); return true; }
@@ -249,11 +294,49 @@ static bool putDark(const std::wstring &name, const std::vector<std::pair<const 
     return ok;
 }
 
+static void dropDark(const std::wstring &name) {  // and its shared copy
+    for (bool all : {false, true}) if (const std::wstring dir = darkFolder(all); !dir.empty()) DeleteFileW((dir + name).c_str());
+}
+
 bool saveDark(const DarkMaps &m) {
     if ((int)m.fixed.size() != m.w * m.h || (int)m.sliding.size() != m.lines * m.w) return false;
-    DarkHeader hd = {kDarkMagic, (uint32_t)m.w, (uint32_t)m.h, (uint32_t)m.fps, (uint32_t)m.lines};
+    DarkHeader hd = {kDarkPacked, (uint32_t)m.w, (uint32_t)m.h, (uint32_t)m.fps, (uint32_t)m.lines};
     memcpy(hd.black, m.black, sizeof hd.black);
-    return putDark(darkName(m.camera, m.w, m.fps, m.bias), {{&hd, sizeof hd}, {m.fixed.data(), m.fixed.size() * 2}, {m.sliding.data(), m.sliding.size() * 2}});
+    const size_t n = m.fixed.size(), all = n + m.sliding.size();
+    std::vector<uint8_t> z(all * 2);  // 0, -1, 1, -2 .. as 0, 1, 2, 3 ..: first all low bytes, then the high ones, nearly all 0
+    for (size_t i = 0; i < all; i++) {
+        const int q = (int)floor((i < n ? m.fixed[i] : m.sliding[i - n]) / (double)kDarkStep + 0.5), v = q < 0 ? -2 * q - 1 : 2 * q;
+        z[i] = (uint8_t)v, z[all + i] = (uint8_t)(v >> 8);
+    }
+    const auto p = packed(z.data(), z.size());
+    if (p.empty() || !putDark(darkName(m.camera, m.w, m.fps, m.bias), {{&hd, sizeof hd}, {p.data(), p.size()}})) return false;
+    if (!m.bias && fits(m)) dropDark(darkName(m.camera, m.w, m.fps, true));  // it was for the time until now
+    return true;
+}
+
+// Once after an update: files of before 1.2.77 get packed, and the ones that nothing reads go.
+void tidyDark() {
+    const std::wstring dir = darkFolder();
+    WIN32_FIND_DATAW fd;
+    HANDLE h = dir.empty() ? INVALID_HANDLE_VALUE : FindFirstFileW((dir + L"\\*5-*-*-*.bin").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::vector<std::wstring> names;
+    do names.push_back(fd.cFileName);
+    while (FindNextFileW(h, &fd));
+    FindClose(h);
+    for (const std::wstring &name : names) {
+        const bool bias = !name.compare(0, 6, kBiasName + 1);
+        if (!bias && name.compare(0, 6, kDarkName + 1)) continue;
+        const size_t f = name.rfind(L'-'), w = name.rfind(L'-', f - 1);
+        if (w < 6) continue;
+        const std::wstring camera = name.substr(6, w - 6);
+        const int width = _wtoi(&name[w + 1]), fps = _wtoi(&name[f + 1]);
+        if ((width != 640 && width != 320) || fps <= 0) continue;
+        if (darkName(camera, width, fps, bias) != L"\\" + name) { dropDark(L"\\" + name); continue; }  // another name now, see darkRate and darkName
+        if (DarkMaps d; bias && loadMap(camera, width, fps, false, d) && fits(d)) { dropDark(L"\\" + name); continue; }
+        const std::vector<uint8_t> file = wholeFile(dir + L"\\" + name);
+        if (DarkMaps m; file.size() > 4 && !memcmp(file.data(), &kDarkMagic, 4) && loadMap(camera, width, fps, bias, m)) saveDark(m);
+    }
 }
 
 bool hasDark(const std::wstring &camera, int w, int fps) {
@@ -261,26 +344,33 @@ bool hasDark(const std::wstring &camera, int w, int fps) {
            GetFileAttributesW(darkFile(camera, w, fps, true).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-static const uint32_t kPixelMagic = 0x58505350;  // "PSPX"
+DarkState darkState(const std::wstring &camera, int w, int fps) {
+    DarkMaps m;
+    const bool any = loadDark(camera, w, fps, m);
+    return any && !m.bias ? kDarkSaved : GetFileAttributesW(darkFile(camera, w, fps, false).c_str()) != INVALID_FILE_ATTRIBUTES ? kDarkDamaged : any ? kDarkBias : kDarkMissing;
+}
+
+static const uint32_t kPixelMagic = 0x58505350, kPixelPacked = 0x50505350;  // "PSPX": plain, until 1.2.76; "PSPP"
 static const size_t kPixelBytes = (size_t)kPixelLevels * 640 * 480;
 static std::wstring pixelName(const std::wstring &camera) { return L"\\pixels1-" + camera + L".bin"; }
 
 bool loadPixels(const std::wstring &camera, std::vector<int8_t> &map) {
-    const std::wstring dir = darkFolder();
-    if (dir.empty()) return false;
-    HANDLE f = CreateFileW((dir + pixelName(camera)).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
+    const std::vector<uint8_t> file = wholeFile(darkFolder() + pixelName(camera));
     uint32_t magic = 0;
-    DWORD got = 0;
+    if (file.size() < sizeof magic) return false;
+    memcpy(&magic, file.data(), sizeof magic);
+    const uint8_t *data = file.data() + sizeof magic;
     map.resize(kPixelBytes);
-    const bool ok = ReadFile(f, &magic, sizeof magic, &got, nullptr) && got == sizeof magic && magic == kPixelMagic &&
-                    ReadFile(f, map.data(), (DWORD)kPixelBytes, &got, nullptr) && got == kPixelBytes;
-    CloseHandle(f);
-    return ok;
+    if (magic == kPixelPacked) return unpacked(data, file.size() - sizeof magic, map.data(), kPixelBytes);
+    if (magic != kPixelMagic || file.size() != sizeof magic + kPixelBytes) return false;
+    memcpy(map.data(), data, kPixelBytes);
+    return true;
 }
 
 bool savePixels(const std::wstring &camera, const std::vector<int8_t> &map) {
-    return map.size() == kPixelBytes && putDark(pixelName(camera), {{&kPixelMagic, sizeof kPixelMagic}, {map.data(), map.size()}});
+    if (map.size() != kPixelBytes) return false;
+    const auto p = packed(map.data(), map.size());
+    return !p.empty() && putDark(pixelName(camera), {{&kPixelPacked, sizeof kPixelPacked}, {p.data(), p.size()}});
 }
 
 bool hasPixels(const std::wstring &camera) {
@@ -395,10 +485,20 @@ void keep(const std::wstring &camera, const Kept &k) {
     FILETIME t;
     GetSystemTimeAsFileTime(&t);
     swprintf_s(v, L"%llu %.4g %.3g %.4g %d %.4g %.4g %.4g %.3g %.4g %.3g %.3g", (unsigned long long)t.dwHighDateTime << 32 | t.dwLowDateTime, k.light, k.extra, k.most, k.less, k.red, k.green, k.blue, k.black, k.white, k.room, k.top);
-    if (const std::wstring was = keptText(camera); was.size() > 20 && !wcscmp(was.c_str() + was.find(L' '), wcschr(v, L' '))) return;  // each write wakes all that watch the settings
+    if (const std::wstring was = keptText(camera); was.size() > 20 && was.find(L' ') != was.npos && !wcscmp(was.c_str() + was.find(L' '), wcschr(v, L' '))) return;  // each write wakes all that watch the settings
     store((L"last " + camera).c_str(), REG_SZ, v, (DWORD)(wcslen(v) + 1) * sizeof *v);
     std::lock_guard<std::mutex> lk(foundLock);
     found[L"last " + camera] = v;
+}
+
+void tellVideo(const std::wstring &camera, double period) {
+    if (camera.empty() || fabs(videoOf(camera) - period) < 1e-6) return;
+    const DWORD v = (DWORD)llround((std::min)(period, 4000.0) * 1e6);
+    store((L"video " + camera).c_str(), REG_DWORD, &v, sizeof v);
+}
+double videoOf(const std::wstring &camera) {
+    DWORD v;
+    return query((L"video " + camera).c_str(), REG_DWORD, &v, sizeof v) ? v / 1e6 : 0;
 }
 
 std::vector<float> specks(std::vector<float> v) {
@@ -502,13 +602,11 @@ std::vector<int16_t> maskedPattern(std::vector<float> v) {
 
 static const wchar_t kMaskedName[] = L"\\masked1-";
 static std::vector<int16_t> maskedOf(const std::wstring &camera) {
+    const std::vector<uint8_t> file = wholeFile(darkFolder() + kMaskedName + camera + L".bin");
     std::vector<int16_t> v(640 * 7);
-    HANDLE f = CreateFileW((darkFolder() + kMaskedName + camera + L".bin").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
-    DWORD got = 0;
-    if (f == INVALID_HANDLE_VALUE) return {};
-    const bool ok = ReadFile(f, v.data(), (DWORD)v.size() * 2, &got, nullptr) && got == v.size() * 2;
-    CloseHandle(f);
-    return ok ? v : std::vector<int16_t>();
+    if (file.size() != v.size() * 2) return {};
+    memcpy(v.data(), file.data(), file.size());
+    return v;
 }
 bool hasMasked(const std::wstring &camera) { return !maskedOf(camera).empty(); }
 bool saveMasked(const std::wstring &camera, const std::vector<int16_t> &own) { return putDark(kMaskedName + camera + L".bin", {{own.data(), own.size() * 2}}); }
@@ -582,6 +680,17 @@ std::wstring givenName(const std::wstring &camera) {
 }
 void giveName(const std::wstring &camera, const std::wstring &name) {
     store((L"name " + camera).c_str(), REG_SZ, name.c_str(), (DWORD)(name.size() + 1) * sizeof(wchar_t));
+}
+
+static const wchar_t kInstances[] = L"Software\\Classes\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\";
+std::wstring entryKey(int number) { return number == 1 ? L"PS3 Eye Camera" : L"PS3 Eye Camera " + std::to_wstring(number); }  // the first is from when there was one for all
+std::wstring entryClass(int number) {  // 62 to 64 and 6C are taken: settings page, media source, microphone effect, IPS3EyeWhich
+    wchar_t t[40];
+    swprintf_s(t, L"{%08X-7F3B-4E0B-9B52-3D0C2E5A9E01}", number > 2 ? 0x6E2A4C80 + number - 3 : number > 1 ? 0x6E2A4C65 : 0x6E2A4C61);
+    return t;
+}
+bool isListed(int number) {
+    return number >= 1 && number <= kListed && (number <= kAlways || !RegGetValueW(HKEY_CURRENT_USER, (kInstances + entryKey(number)).c_str(), L"CLSID", RRF_RT_REG_SZ, nullptr, nullptr, nullptr));
 }
 
 int entryFor(const std::vector<int> &numbers, int entry) {

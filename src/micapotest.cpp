@@ -26,6 +26,7 @@ struct Outer : IUnknown {
 
 int wmain(int argc, wchar_t **argv) {
     testSettings();
+    ps3eye::tellVideo(ps3eye::chosenCamera(), 0);  // a program that films now would have its whine taken away, and that leaves a trace in silence
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     HMODULE m = LoadLibraryW(argc > 1 ? argv[1] : L"ps3eye-mic.dll");
     CK(m);
@@ -62,7 +63,7 @@ int wmain(int argc, wchar_t **argv) {
         for (int again = 0; again < (hold ? 1 : 2); again++) {  // locked, unlocked and locked again, as when an app reopens the microphone
             { HRESULT hr = cfg->LockForProcess(1, &pi, 1, &po); if (hr) printf("lock: %08lx\n", hr); CK(hr == S_OK); }
             HNSTIME late = -1;
-            CK(a->GetLatency(&late) == S_OK && late == (other || !s.micClean || !s.micNoise ? 0 : s.micNoise == ps3eye::kMicNoiseNeural ? 220000 : 100000));
+            CK(a->GetLatency(&late) == S_OK && late == (other || !s.micClean ? 0 : !s.micNoise ? 5000 : s.micNoise == ps3eye::kMicNoiseNeural ? 225000 : 100000));
             unsigned seed = 3;
             double in2 = 0, out2 = 0;
             for (int k = 0; k < (hold ? hold * 100 : 300); k++) {

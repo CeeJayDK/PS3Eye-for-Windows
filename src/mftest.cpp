@@ -1,6 +1,6 @@
 // Tests ps3eye-mfsource.dll without Frame Server or any registration: loads it, creates the source through its
 // class factory, reads frames through a Media Foundation source reader and reports rate, intervals, delay and
-// picture level. mftest DLL race: four threads start and stop it at once. Usage: mftest DLL [WIDTH FPS nv12|yuy2 SECONDS [OUT.y]] ... (several modes in one run: a restart each)
+// picture level. mftest DLL race: four threads start and stop it at once. mftest buffers: its picture buffers alone, no camera. Usage: mftest DLL [WIDTH FPS nv12|yuy2 SECONDS [OUT.y]] ... (several modes in one run: a restart each)
 #include <windows.h>
 #include <initguid.h>
 #include <mfapi.h>
@@ -15,7 +15,9 @@
 #include <functional>
 #include <thread>
 #include <atomic>
+#include <psapi.h>
 #include "testsettings.h"
+#include "mfbuffers.h"
 
 DEFINE_GUID(CLSID_PS3EyeMediaSource, 0x6e2a4c63, 0x7f3b, 0x4e0b, 0x9b, 0x52, 0x3d, 0x0c, 0x2e, 0x5a, 0x9e, 0x01);
 
@@ -116,7 +118,38 @@ static int run(const std::function<HRESULT(IMFMediaSource **)> &make, int W, int
 
 static int highOf(const char *size) { const char *x = strchr(size, 'x'); return x ? atoi(x + 1) : atoi(size) * 3 / 4; }  // "640" or "640x360"
 
+// A program that holds 1 to 12 pictures at a time: none is given out twice, nearly all come from the same few, and no page faults are left.
+static int testBuffers() {
+    const DWORD bytes = 640 * 480 * 2;
+    auto faults = [] { PROCESS_MEMORY_COUNTERS c = {sizeof c}; GetProcessMemoryInfo(GetCurrentProcess(), &c, sizeof c); return c.PageFaultCount; };
+    int bad = 0;
+    for (size_t held : {1, 3, 12}) {
+        std::vector<IMFMediaBuffer *> has;
+        DWORD before = 0;
+        {
+            Buffers all(bytes);
+            for (int i = 0; i < 400; i++) {
+                if (i == 100) before = faults();
+                IMFMediaBuffer *b = nullptr;
+                BYTE *p;
+                if (FAILED(all.get(&b)) || FAILED(b->Lock(&p, nullptr, nullptr))) return 1;
+                bad += std::count(has.begin(), has.end(), b) != 0;
+                memset(p, i, bytes), b->Unlock();
+                has.push_back(b);
+                if (has.size() > held) { const size_t k = i % has.size(); has[k]->Release(), has.erase(has.begin() + k); }  // in any order
+            }
+            const double each = (faults() - before) / 300.0;
+            printf("%zu held: %.1f page faults a picture\n", held, each);
+            bad += held < 8 && each > 2;
+        }
+        for (IMFMediaBuffer *b : has) { BYTE *p; bad += FAILED(b->Lock(&p, nullptr, nullptr)); memset(p, 1, bytes), b->Unlock(); bad += b->Release() != 0; }  // the source is gone, the program's pictures are not
+    }
+    printf(bad ? "buffers: %d wrong\n" : "buffers: right\n", bad);
+    return bad != 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "buffers")) { MFStartup(MF_VERSION); return testBuffers(); }
     if (argc < 2) { printf("usage: mftest DLL|camera [WIDTH FPS nv12|yuy2 SECONDS [OUT.y]]...\n"); return 2; }
     setvbuf(stdout, nullptr, _IONBF, 0);
     testSettings();

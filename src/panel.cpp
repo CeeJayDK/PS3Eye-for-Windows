@@ -39,9 +39,11 @@ const Row kRows[] = {
     {kTabCamera, &Settings::lift, L"Digital gain", kSlider, nullptr, false},
     {kTabCamera, &Settings::keepBright, L"Keep detail in the brightest parts", kCheck, nullptr, false},
     {kTabCamera, &Settings::hdr, L"Two exposures in turn (HDR)", kCheck, nullptr, false},
+    {kTabCamera, &Settings::quick, L"Shorter exposure when something moves fast", kCheck, nullptr, false},
     {kTabCamera, &Settings::antiFlicker, L"Light flicker", kCombo, kFlickerItems, false},
     {kTabCamera, &Settings::flickerSoft, L"In dim light: longer exposure, flicker bands removed", kCheck, nullptr, false},
     {kTabCamera, &Settings::flickerTube, L"Fast frame rates: flicker of tube lights removed", kCheck, nullptr, false},
+    {kTabCamera, &Settings::compress, L"Less USB data: the camera compresses the picture", kCheck, nullptr, false},
     {kTabWhite, &Settings::whiteBalance, L"White balance", kCombo, kWbItems, false},
     {kTabWhite, &Settings::kelvin, L"Light colour", kSlider, nullptr, false},
     {kTabWhite, &Settings::red, L"Red", kSlider, nullptr, false},
@@ -87,12 +89,14 @@ const int kNumRows = sizeof kRows / sizeof kRows[0];
 // What each setting does, shown while the mouse rests on it. Short: the guide has the rest. The delays were measured.
 const struct { int Settings::*p; const wchar_t *text; } kTips[] = {
     {&Settings::lowLatency, L"The newest picture possible, for eye and motion tracking: exposures of at most 2 ms, no noise filter. Darker and grainier in dim light. Leave it off for video calls."},
+    {&Settings::compress, L"For many cameras at once, or a USB port, hub or extension that can't carry so much. The camera sends its picture as JPEG, about a sixth of the data, up to a third in dim light, at every resolution and frame rate. If pictures still get lost, it compresses more. Fine detail gets a little coarser. The picture stops for a moment when you change this.\n\nRecommended: off, unless pictures get lost or the picture stutters."},
     {&Settings::autoExposure, L"Keeps the picture bright enough. In dim light it chooses long exposures; half of the exposure counts as delay.\n\nRecommended: on. Turn it off to set the three sliders yourself; they start from what it had found."},
     {&Settings::exposure, L"How long the sensor collects light. Longer: brighter with less grain, but moving things blur. Half of it counts as delay: 16 ms make the picture 8 ms older."},
     {&Settings::gain, L"How much the sensor amplifies its signal. More: brighter, but bright parts blow out sooner. No delay."},
     {&Settings::lift, L"Brightens the picture afterwards, on the PC, and is kinder to bright parts than Gain. No delay."},
     {&Settings::keepBright, L"Lamps and windows keep their detail up to twice as far before they turn plain white, for a little less contrast in bright parts.\n\nRecommended: on."},
     {&Settings::hdr, L"For a window or a lamp in the picture. Every second picture is taken darker, and what is plain white in the bright one comes from the darker one. With automatic exposure it only happens while something is too bright and it helps; meanwhile this is grey. Never over 250 fps. Things that move fast can look a little grainier. No measurable delay.\n\nRecommended: on."},
+    {&Settings::quick, L"With automatic exposure in good light: while something moves fast, the exposure is a half or a quarter as long and Gain makes up for it. Less smear, but a little more grain until a second and a half after it has stopped. It takes about a fifth of a second to notice. No effect in dim light, or while two exposures take turns."},
     {&Settings::antiFlicker, L"Lamps flicker with the mains, which makes dark bands roll through the picture. This keeps the exposure in step with them: 50 times a second in Europe and most of the world, 60 in the Americas.\n\nRecommended: Automatic."},
     {&Settings::flickerSoft, L"In dim light, keeping in step with the lamps would cost light. With this on the exposure may be longer, so there is less grain, and the bands that then appear are taken out afterwards.\n\nRecommended: on. Turn it off if you see bands in the dark."},
     {&Settings::flickerTube, L"For fluorescent tubes above 50 fps, where no exposure is long enough to even out all of their flicker. It learns the rest in each part of the picture, within about a second, and takes it out. Without such light it does nothing.\n\nRecommended: on."},
@@ -189,6 +193,7 @@ bool enabled(const Settings &s, int Settings::*p) {
     if (p == &Settings::wbSpeed) return s.whiteBalance == kWbAuto;
     if (p == &Settings::red || p == &Settings::green || p == &Settings::blue) return s.whiteBalance == kWbManual;
     if (p == &Settings::antiFlicker || p == &Settings::denoise || p == &Settings::hdr) return !s.lowLatency;
+    if (p == &Settings::quick) return s.autoExposure && !s.lowLatency;
     if (p == &Settings::flickerSoft) return !s.lowLatency && s.antiFlicker != kFlickerOff;
     if (p == &Settings::flickerTube) return !s.lowLatency && s.antiFlicker != kFlickerOff && s.flickerSoft;
     if (p == &Settings::denoiseAuto) return s.denoise != 0 && !s.lowLatency;
@@ -262,7 +267,11 @@ bool Panel::handle(HWND dlg, UINT msg, WPARAM wp, LPARAM lp, bool window) {
             SendMessageW(c, TBM_SETPOS, TRUE, SendMessageW(c, TBM_GETPOS, 0, 0) + (more ? 1 : -1));
             return changed(dlg);
         }
-        if (id == ID_DEFAULTS) { s_ = Settings(), saveSettings(s_, camera_), show(dlg); return true; }
+        if (id == ID_DEFAULTS) {
+            if (theme::ask(dlg, L"Defaults", L"Reset all settings?", L"This puts every setting of this camera back to its default, on all tabs: the picture and the sound.", L"&Reset"))
+                s_ = Settings(), saveSettings(s_, camera_), show(dlg);
+            return true;
+        }
         if (id >= ID_CTRL && id < ID_CTRL + kNumRows) {
             Kind k = kRows[id - ID_CTRL].kind;
             if ((k == kCheck && code == BN_CLICKED) || (k == kCombo && code == CBN_SELCHANGE)) return changed(dlg);
@@ -298,6 +307,7 @@ bool Panel::handle(HWND dlg, UINT msg, WPARAM wp, LPARAM lp, bool window) {
         return false;
     case WM_DESTROY:
         KillTimer(dlg, TIMER_WATCH);
+        for (HWND t : tips_) DestroyWindow(t);  // they belong to the program's window around this page, which may stay open for hours
         if (pending_) setCalibration(kCalIdle, camera_);  // nobody waits for it any more
         return false;
     }
@@ -485,10 +495,9 @@ void Panel::update(HWND dlg) {  // value labels and which controls apply
 
 // Lens shading calibration: here if the camera is free, else by the app streaming from it.
 void Panel::calibrate(HWND dlg) {
-    if (MessageBoxW(dlg, L"Fill the whole picture with an evenly lit white surface, for example a sheet of white "
+    if (!theme::ask(dlg, L"Calibrate lens shading", L"Show the camera an even white surface", L"Fill the whole picture with an evenly lit white surface, for example a sheet of white "
                          L"paper held just in front of the lens and facing a lamp or a window.\n\n"
-                         L"Keep the camera and the paper still, then press OK.",
-                    L"Calibrate lens shading", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
+                         L"Keep the camera and the paper still, then press Start.", L"&Start"))
         return;
     SetDlgItemTextW(dlg, ID_STATUS, L"Calibrating...");
     UpdateWindow(dlg);

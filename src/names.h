@@ -14,9 +14,6 @@
 
 namespace ps3eye {
 
-// The entries' keys in the list. The first is from when there was one entry for all, so programs that saved it keep camera 1.
-inline const wchar_t *const kEntries[kListed] = {L"PS3 Eye Camera", L"PS3 Eye Camera 2"};
-
 inline std::wstring usualName(int number, const wchar_t *more = L"") { return L"PS3 Eye Camera " + std::to_wstring(number) + L" (CeeJay.dk" + more + L")"; }
 inline std::wstring programName(const std::wstring &camera) {
     const std::wstring given = givenName(camera);
@@ -32,14 +29,15 @@ inline std::wstring tidyName(std::wstring s) {
 }
 
 // This user's name for an entry of the DirectShow list, for 64-bit and 32-bit programs: a copy of the installed entry, which Windows then
-// shows instead of it. Empty: the installed one again.
+// shows instead of it. Empty: the installed one again. Over kAlways none is installed: a copy of the first with a class of its own.
 inline void nameEntry(int number, const std::wstring &name) {
     if (number < 1 || number > kListed) return;
-    const std::wstring key = std::wstring(L"Software\\Classes\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\") + kEntries[number - 1];
+    const std::wstring key = std::wstring(L"Software\\Classes\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\") + entryKey(number);
+    const std::wstring first = key.substr(0, key.rfind(L'\\') + 1) + entryKey(1), own = entryClass(number);
     for (REGSAM view : {KEY_WOW64_64KEY, KEY_WOW64_32KEY}) {
         HKEY from, to;
         if (name.empty()) { RegDeleteKeyExW(HKEY_CURRENT_USER, key.c_str(), view, 0); continue; }
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.c_str(), 0, KEY_QUERY_VALUE | view, &from)) continue;  // not installed for these programs
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, (number > kAlways ? first : key).c_str(), 0, KEY_QUERY_VALUE | view, &from)) continue;  // not installed for these programs
         if (!RegCreateKeyExW(HKEY_CURRENT_USER, key.c_str(), 0, nullptr, 0, KEY_SET_VALUE | view, nullptr, &to, nullptr)) {
             wchar_t value[64];
             BYTE data[4096];
@@ -48,6 +46,7 @@ inline void nameEntry(int number, const std::wstring &name) {
                 if (RegEnumValueW(from, i, value, &len, nullptr, &type, data, &cb)) break;
                 RegSetValueExW(to, value, 0, type, data, cb);
             }
+            if (number > kAlways) RegSetValueExW(to, L"CLSID", 0, REG_SZ, (const BYTE *)own.c_str(), (DWORD)(own.size() + 1) * sizeof(wchar_t));
             RegSetValueExW(to, L"FriendlyName", 0, REG_SZ, (const BYTE *)name.c_str(), (DWORD)(name.size() + 1) * sizeof(wchar_t));
             RegCloseKey(to);
         }
@@ -57,7 +56,12 @@ inline void nameEntry(int number, const std::wstring &name) {
 
 inline void renameCamera(const std::wstring &camera, const std::wstring &name) {
     giveName(camera, name);
-    nameEntry(cameraNumber(camera), name);
+    nameEntry(cameraNumber(camera), name.empty() && cameraNumber(camera) > kAlways ? programName(camera) : name);
+}
+
+// An entry for this camera, if it has none yet: see kAlways.
+inline void listCamera(const std::wstring &camera) {
+    if (const int n = cameraNumber(camera); n <= kListed && !isListed(n)) nameEntry(n, programName(camera));
 }
 
 // The names in Windows' own lists, by the camera that is on each port now. write: puts them right. True: they all are.

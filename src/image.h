@@ -1,19 +1,23 @@
 // From the camera's raw Bayer frame to the picture an app gets: optional removal of mains light bands, temporal noise
 // filter, optional lens shading correction, demosaic, brightness/contrast/gamma, saturation/hue/vibrance, mirror/flip, and
-// output as RGB24, YUY2 or I420 (BT.601 limited range for the YUV formats).
+// output as RGB24, YUY2, I420 or NV12 (BT.601 limited range for the YUV formats).
 // From the noise filter on, everything is in 1/256 codes; the 8 bits of the output are made once, at the end, with dither.
 // Works row by row on small line buffers; nothing is allocated per frame.
 #pragma once
 #include <stdint.h>
 #include <math.h>
+#include <windows.h>
+#include <atomic>
+#include <functional>
 #include <mutex>
+#include <thread>
 #include <string.h>
 #include <vector>
 #include "settings.h"
 
 namespace ps3eye {
 
-enum class Format { RGB24, YUY2, I420 };
+enum class Format { RGB24, YUY2, I420, NV12 };
 inline int frameBytes(Format f, int w, int h) { return f == Format::RGB24 ? w * h * 3 : f == Format::YUY2 ? w * h * 2 : w * h * 3 / 2; }
 
 // What mains lamps do to a rolling-shutter picture, learned from the frames before and predicted for the next one. Lamps pulse twice a
@@ -40,6 +44,20 @@ private:
     int seen_[N], age_[S * X];  // frames learned from; frames since the strip's scene last changed
 };
 
+// Up to two threads that help with a job, made when they are first needed.
+class Crew {
+public:
+    ~Crew();
+    void start(int n, std::function<void(int)> job);  // job(1), job(2) on theirs, soon
+    void finish();                                    // none of them is in it any more
+private:
+    std::function<void(int)> job_;
+    std::atomic<bool> open_{false}, quit_{false};
+    std::atomic<long> inside_{0};
+    HANDLE wake_[2] = {};
+    std::vector<std::thread> threads_;
+};
+
 class Processor {
 public:
     Processor() { set(Settings()); }
@@ -47,6 +65,8 @@ public:
     // Writes only this many rows, from the middle: 640 x 360 is what a 16:9 program wants, 640 x 400 a 16:10 one. Everything still works on the whole picture.
     // From configure() on it is all rows. An even number, and evenly many left out above and below.
     void showRows(int rows) { cut_ = (h_ - rows) / 2; }
+    // And only this many columns, from the middle (Camera::kNarrow): a multiple of 32 less than all.
+    void showColumns(int columns) { side_ = (w_ - columns) / 2; }
     bool shown() const { return nextPair_ >= h_ - cut_; }  // those rows are done; the frame itself may need more rows()
     void set(const Settings &s);        // thread-safe; takes effect from the next frame
     void setShading(const uint16_t *map);  // kShadeN gains, or nullptr; thread-safe
@@ -56,12 +76,15 @@ public:
     static uint8_t lone(const uint8_t *p) { return p[0] == 255 && p[-2] < 240 && p[2] < 240 ? (uint8_t)((p[-2] + p[2] + 1) / 2) : p[0]; }
     // Of the frame about to begin (Camera::live), so call it after Camera::beginFrame. The rest: with two exposures in turn, see merge().
     void setExposure(int lines, int turn = 0, float light = 1, float own = 1, float red = 1, float blue = 1, float asked = 0) { asked_ = asked, wantExposure_ = lines, turn_ = turn, light_ = light, own_ = own, times_[1] = red, times_[2] = blue; }
+    void setSqueezed(bool on) { if (on != squeezed_) { squeezed_ = on; for (auto &r : sharedOf_) r[0] = r[1] = on ? 1.7f : 1.0f; } }  // the camera compressed the picture (Camera::squeezed); between frames, as the rest
     // Automatic exposure keeps the sensor's gain at 4x at most: more only lifts the picture and blows out what is bright
     // (measured 23 December). The rest is done here, after the noise filter, from its 16-bit average. From the streaming thread.
     void setLift(double lift);
     // lift times as much light above black, bending over so that white stays white. lut: by raw brightness, in 1/16 codes.
     static void liftCurve(double lift, uint8_t lut[4096]);
+    static int helpers;    // how many other threads may help with a picture when its rows pile up (not at 60 fps: then one keeps up)
     static bool shuffles;  // the processor has SSSE3; the tests turn it off to try the way without
+    static bool wide;      // and AVX2: rows.inl does 16 pixels at a time
     // Light that a clear leaves behind in a pixel, whatever the exposure (of 16384, gain 1x), by how many times over a whole frame fills it.
     static double leftOver(double times);
     static int blackIn;  // where frames have black (Q6): kBlackIn; tests and old recordings: kBlackOut. Set before setLift.
@@ -113,11 +136,23 @@ private:
         int shadingStrength;
         bool tube;
     };
-    void steadyRows(const uint8_t *bayer, int to);
+    // See step(). seen: rows it has taken in; done: rows it has handed on.
+    enum { kSteps = 4, kBite = 32, kBehind = 64 };
+    struct alignas(64) Step { std::atomic<int> seen{0}, done{0}; std::atomic<bool> busy{false}; } steps_[kSteps];
+    std::atomic<long> ticks_{0}, waiting_{0};  // work()'s: changes when a step has moved on; how many wait for that
+    int step(int k, const uint8_t *bayer, int ready);
+    void work(const uint8_t *bayer, int goal, int who);
+    void mergedAll();
+    bool starts_ = false;              // this frame is the noise filter's first
+    void steadyRowsSse2(const uint8_t *bayer, int to);
+    void steadyRowsAvx2(const uint8_t *bayer, int to);
     int steadied_ = 0, frame_ = 0;
     void denoise(const uint8_t *bayer, int from, int to);
+    void denoiseSse2(const uint8_t *bayer, int from, int to);
+    void denoiseAvx2(const uint8_t *bayer, int from, int to);
     void deband(const uint8_t *bayer, int from, int to);
-    void merge(const uint8_t *bayer, int from, int to);  // whole pairs of rows
+    void mergeSse2(const uint8_t *bayer, int from, int to);  // whole pairs of rows
+    void mergeAvx2(const uint8_t *bayer, int from, int to);  // whole pairs of rows
     void beginMerge(uint64_t id);
     void evenRow(const uint8_t *in, const uint16_t *lut, uint8_t *out, int y, const double *part);  // takes tube_'s part out
     void buildGain();
@@ -130,15 +165,25 @@ private:
     double blackAt_ = 0, whiteAt_ = 255;
     uint16_t levelled_[3][kFineN];     // t_.lut behind the levels it found
     void pair(int sy);
-    void toGreen(int y);
-    template <int> void mix(int, const short *const[2], const short *const[2], const short *, const short *, const short *, const short *);
-    void slopes(int y);
+    void toGreenSse2(int y);
+    void toGreenAvx2(int y);
+    template <int> void mixSse2(int, const short *const[2], const short *const[2], const short *, const short *, const short *, const short *);
+    template <int> void mixAvx2(int, const short *const[2], const short *const[2], const short *, const short *, const short *, const short *);
+    void slopesSse2(int y);
+    void slopesAvx2(int y);
     // Per 2 x 2 cell and row (a ring of 8), in 1/16 codes, -1 and w / 2 valid: the green at its red or blue pixel, and that colour less the green. From them
     // products_: what slopes() adds up, of the last row of red and of blue; slope_: how much red and blue change with the green, less 1, Q15.
     std::vector<short> own_g_, own_d_, slope_[2];
+    // Grain left in what the demosaic gets, in codes; 2 where that isn't known. Its slopes are pulled to 1 by the square of it, within these
+    // limits: 0.1 dB better than the same for all, and 2 % less error at edges (little grain) or in colours (much), at no cost.
+    double grain_ = 2;
+    int pull(int least) const { return (int)(std::min)((std::max)(least * grain_ * grain_, 400.0), 1600.0); }  // square codes
     std::vector<int> products_[2];
     std::vector<uint16_t> lumas_;      // LumaSharpen: the last 8 rows' brightness in 1/32 codes, padded
-    void sharpen(int y, uint16_t *row) const;
+    void yuvSse2(const uint16_t *l, int oy);
+    void yuvAvx2(const uint16_t *l, int oy);
+    void sharpenSse2(int y, uint16_t *row) const;
+    void sharpenAvx2(int y, uint16_t *row) const;
     int lined_ = 0;                    // rows through line(), in a ring of 8 in lines_
     int greened_ = 0, padded_ = 0;     // rows through toGreen(); and in bayer_
     std::vector<short> bayer_, work_, bends_;  // toGreen(): the last 8 rows in 1/8 codes, padded; and see there
@@ -146,11 +191,11 @@ private:
     double lift_ = 0;  // 0: setLift not called yet
     int steep_[256] = {};  // raw codes by which a pixel changes per unit of its light's relative change, Q8; the changes are small (a tenth), so straight
     uint16_t liftLut_[kFineN + 1];     // by brightness in 1/16 codes, to 1/256 codes
-    void liftRow(const uint16_t *in, uint16_t *out) const;  // w_ pixels in 1/256 codes, between the steps in a straight line
+    void liftRow(const uint16_t *in, uint16_t *out, int w) const;  // w_ pixels in 1/256 codes, between the steps in a straight line
     int widened_ = 0;                  // rows done by widen()
     uint8_t from_[256];                // the brightness that was lifted to this one, and how much steeper it became
     float steeper_[256];
-    int w_ = 0, h_ = 0, cut_ = 0;
+    int w_ = 0, h_ = 0, cut_ = 0, side_ = 0;
     std::mutex lock_;
     Tables wanted_ = {}, t_ = {};      // t_: this frame's snapshot of wanted_
     Format f_ = Format::RGB24;
@@ -172,7 +217,16 @@ private:
     void measureNoise();
     // Colour noise: red and blue as differences to the green around them, averaged over neighbours that are alike.
     // cell_: 8 rows (a ring) of 2 x 2 Bayer cells in 5 planes each for red and blue; see colour().
-    void colour(int ready);
+    void colourSse2(int ready);
+    void colourAvx2(int ready);
+    void patchesSse2(const uint8_t *bayer, int ready);
+    void patchesAvx2(const uint8_t *bayer, int ready);
+    enum { kYoung = 96 };               // up to 12 frames, in eighths: how old an average is helped by patches()
+    int split_ = 0, calmed_ = 0;       // rows of cells in planes_; rows through patches()
+    std::vector<uint8_t> planes_;      // the frame, each of the four colours of a cell a row of its own, and two of what the other green is there
+    std::vector<uint16_t> near_;       // for each place searched, 4 rows of cells (a ring): how much three of them in a row differ from those there
+    int nearAt_[4][20];                // which row of cells is there, by 16 cells
+    uint16_t patchNoise_[256], patchScale_[256], patchGrain_[256];  // by brightness: the difference that is noise; what makes the rest 256 where it is too much; how far the two greens may be apart by chance, 8.8
     int coloured_ = 0, cells_ = 0;     // rows done; rows of cells read
     short alikeG_[256], alikeC_[2][256];  // how much two neighbours' green (Q0) and difference to green (Q3) may differ
     std::vector<short> cell_;
@@ -185,6 +239,11 @@ private:
     std::vector<short> off_;           // the last 8 rows' differences to that average, in 1/16 codes, before it was updated
     int offRows_ = 0;                  // rows of them done this frame
     float pooled_[2][2][8];            // from a 5 x 5 sum of them to the scale of the pixel's own noise
+    // In a compressed picture neighbours share part of their noise, so the sums have up to 3.3 times as much of it (measured 1 January, two
+    // cameras): it passed for motion and the averages never got old. How many times, by Bayer position; 1 without compression.
+    bool squeezed_ = false;
+    float sharedOf_[2][2] = {{1, 1}, {1, 1}};
+    uint32_t sharing_[2][2][256] = {};
     float ageScale_[kMostFrames * 8 + 1];  // how much smaller a pixel's difference to an average of this age counts
     std::vector<uint16_t> filtered_;   // the Bayer frame after the noise filter, lift and shading, 8.8, w*h
     std::vector<uint16_t> placed_;     // 320 x 240: the same with every colour in its place, and before that moved along the rows only
@@ -205,7 +264,6 @@ private:
     int wantExposure_ = 0, exposure_[2] = {};
     bool banding_ = false;
     int debanded_ = 0;                 // rows of this frame corrected
-    bool bandDone_ = false;            // this frame's light measured
     LampLight lamps_[2];               // with two exposures in turn the short ones have theirs: each sees the same phases again and again
     std::vector<double> strips_;       // this frame's green light per strip
     std::vector<uint8_t> clean_;       // corrected frame, w*h
@@ -238,7 +296,8 @@ private:
     float squeeze_ = 1, evenTop_ = 1;  // how much of the base's range over kEvenFrom is left; toneTop_ after that
     std::vector<float> logs_, squares_, baseBy_, baseAt_;
     bool based_ = false;
-    void even(int16_t *upper, int16_t *lower, int y);  // two rows
+    void evenSse2(int16_t *upper, int16_t *lower, int y);  // two rows
+    void evenAvx2(int16_t *upper, int16_t *lower, int y);  // two rows
     void findBase();
     int above_[72] = {}, cellsSeen_ = 0;        // cells of the short frame up to 1, 1.1, 1.2 .. 8 times white and over; and all that were looked at
     float quiet_[kLevels];             // by brightness: what a quarter of the cells differ less than, between the two
@@ -248,6 +307,8 @@ private:
     float blackOwn_ = 0;               // that gain
     int darker_[2][2], darks_;         // where both are dark, in this frame: how much brighter the long one is, summed over how many pixels
     std::vector<uint8_t> both_;        // the merged frame
+    struct Between { int i; float f; } between_[320];  // where a cell is among the 80 blocks' centres
+    Crew crew_;                        // last, so that it goes first
 public:
     const LampLight &lamps() const { return lamps_[0]; }
 };

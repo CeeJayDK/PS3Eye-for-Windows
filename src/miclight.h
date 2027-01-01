@@ -4,6 +4,7 @@
 // light stays steady; when it stops, the blinking takes over at the next second.
 #pragma once
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <thread>
 #include "usb.h"
@@ -12,7 +13,15 @@ namespace ps3eye {
 
 class MicLight {
 public:
-    static MicLight &get() { static auto *l = new MicLight; return *l; }  // never destroyed: the process may end while it blinks
+    // Of the camera on this USB port (cameraId); empty, if Windows didn't say which: of them all.
+    static MicLight &on(const std::wstring &port) {
+        static std::mutex lock;
+        static auto *all = new std::map<std::wstring, MicLight>;  // never destroyed: the process may end while one blinks
+        std::lock_guard<std::mutex> lk(lock);
+        MicLight &l = (*all)[port];
+        if (!l.port_) l.port_ = &all->find(port)->first;
+        return l;
+    }
 
     void start() {  // one call for each recording, with a stop() for each
         std::lock_guard<std::mutex> lk(lock_);
@@ -30,7 +39,6 @@ public:
     void heard() { sounds_.fetch_add(1, std::memory_order_relaxed); }  // each time sound comes in; fine on an audio thread
 
 private:
-    // shortcut: every PS3 Eye on the PC blinks, not only the one that listens; match by USB port if someone uses two
     void run() {
         uint32_t seen = sounds_;
         ULONGLONG begun = 0, last = 0;
@@ -46,6 +54,7 @@ private:
             if (on == lit) continue;
             lit = on;
             for (const auto &path : listDevices()) {
+                if (!port_->empty() && cameraId(path) != *port_) continue;
                 HANDLE file;
                 WINUSB_INTERFACE_HANDLE usb;
                 if (openUsb(path, file, usb, 20)) redLight(usb, on), closeUsb(file, usb);
@@ -53,6 +62,7 @@ private:
         }
     }
 
+    const std::wstring *port_ = nullptr;
     std::mutex lock_;
     int users_ = 0;
     HANDLE quit_ = nullptr;

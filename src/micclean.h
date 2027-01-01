@@ -25,7 +25,7 @@ public:
     void step(double *x, int ch) {
         double m = 0;
         for (int c = 0; c < ch; c++) m += x[c];
-        for (Tone &t : tones_) t.sum += m * t.at, t.at *= t.turn;
+        for (Tone &t : tones_) for (Part &q : t.part) q.sum += m * q.at, q.at *= q.turn;
         if (++n_ == kBlock) look();
         if (!found_) return;
         const int a = (int)pos_, b = a + 1 < size_ ? a + 1 : 0;
@@ -41,45 +41,63 @@ public:
     // Whether the last 20 ms were background only, and how loud that is: nothing is learnt from a voice, or its echo would stay.
     void calm(bool yes, double level) { calm_ = yes, loud_ += !yes, most_ = 4 * level; }
     double period() const { return found_ ? period_ : 0; }  // samples a frame, 0: no video heard
+    // Samples a frame as the driver says it, so there is nothing to wait for; 0: it says nothing, so listen.
+    void tell(double period) {
+        told_ = period >= 32 && period <= kSize / 2 ? period : 0;
+        if (told_) start(told_);
+        else found_ = false;
+    }
 
 private:
     typedef std::complex<double> cd;
     static constexpr int kBlock = 16000, kBlocks = 8;  // a tone counts when its phase holds over 8 calm seconds
-    static constexpr int kSize = 1282;                 // two steps a sample for the longest frame (25 fps)
+    static constexpr int kSize = 2136;                 // two steps a sample for the longest frame (15 fps)
     static constexpr double kLearn = 1.0 / (16000 * 6);  // over 6 s
+    struct Part { cd turn, at = 1, sum, last[kBlocks]; };  // one multiple of the frame rate
     struct Tone {
-        double period; int times;  // samples a frame; which multiple of the frame rate to listen for
-        cd turn, at = 1, sum, last[kBlocks];
-        Tone(double p, int k) : period(p), times(k), turn(std::polar(1.0, -2 * 3.14159265358979323846 * k / p)) {}
+        double period;  // samples a frame
+        Part part[2];
+        Tone(double p, int k, int l) : period(p) { part[0].turn = std::polar(1.0, -2 * 3.14159265358979323846 * k / p), part[1].turn = std::polar(1.0, -2 * 3.14159265358979323846 * l / p); }
     };
+    void start(double period) { found_ = true, period_ = period, size_ = (int)ceil(2 * period_), pos_ = seen_ = 0, memset(wave_, 0, sizeof wave_); }
     void look() {
         n_ = 0;
         const bool use = loud_ < 10;  // of 50
         loud_ = 0;
         const Tone *best = nullptr;
         for (Tone &t : tones_) {
-            if (use) t.last[blocks_ % kBlocks] = t.sum / (std::abs(t.sum) + 1e-30);
-            t.sum = 0, t.at /= std::abs(t.at);
-            cd s;
-            for (const cd &u : t.last) s += u;
+            double held = kBlocks;
+            for (Part &q : t.part) {
+                if (use) q.last[blocks_ % kBlocks] = q.sum / (std::abs(q.sum) + 1e-30);
+                q.sum = 0, q.at /= std::abs(q.at);
+                cd s;
+                for (const cd &u : q.last) s += u;
+                held = std::min(held, std::abs(s));
+            }
             // Half the frame rate has the same tones, so the longest frame that fits is right for both.
-            if (std::abs(s) > (found_ && period_ == t.period ? 0.7 : 0.92) * kBlocks && (!best || t.period > best->period)) best = &t;
+            if (held > (found_ && period_ == t.period ? 0.7 : 0.92) * kBlocks && (!best || t.period > best->period)) best = &t;
         }
         blocks_ += use;
+        if (told_) return;
         if (best && found_ && best->period == period_) return;
-        found_ = best != nullptr;
-        if (best) period_ = best->period, size_ = (int)ceil(2 * period_), pos_ = seen_ = 0, memset(wave_, 0, sizeof wave_);
+        found_ = false;
+        if (best) start(best->period);
     }
     // Clocks of the 24 MHz crystal: 1500 a sample; 784 a row and 510 rows a frame at 640 x 480 and 60 fps, 576 and 278 at 320 x 240 and 150 fps.
     static constexpr double vga(double fps) { return 784.0 * 510 / 1500 * 60 / fps; }
     static constexpr double qvga(double fps) { return 576.0 * 278 / 1500 * 150 / fps; }
-    // The loudest multiple in each mode, measured; away from the mains hum.
-    Tone tones_[17] = {{vga(90), 64}, {vga(75), 16}, {vga(60), 16}, {vga(50), 16}, {vga(40), 16}, {vga(100 / 3.0), 16}, {vga(30), 16}, {vga(25), 16},
-                       {qvga(225), 4}, {qvga(187.5), 9}, {qvga(150), 9}, {qvga(125), 9}, {qvga(100), 44}, {qvga(90), 44}, {qvga(75), 44}, {qvga(60), 44}, {qvga(30), 44}};
+    // Two multiples for each mode, which must both be there: with one, another mode's tones were often taken for it (11 of 30 modes
+    // wrong or not found; measured in all of them, 31 December). They are loud there and never both in a mode with other frames.
+    // shortcut: 17 fps and less at 320 x 240, and 10 and less at 640 x 480, aren't recognized; only our own preview offers those.
+    Tone tones_[28] = {{vga(120), 4, 7}, {vga(100), 4, 6}, {vga(90), 4, 9}, {vga(75), 7, 80}, {vga(60), 16, 80}, {vga(50), 16, 80}, {vga(40), 16, 80},
+                       {vga(100 / 3.0), 16, 80}, {vga(30), 16, 80}, {vga(25), 16, 80}, {vga(20), 16, 80}, {vga(15), 16, 80},
+                       {qvga(375), 2, 3}, {qvga(300), 3, 4}, {qvga(250), 3, 4}, {qvga(225), 3, 4}, {qvga(187.5), 3, 22}, {qvga(150), 22, 44},
+                       {qvga(140.625), 22, 44}, {qvga(125), 22, 44}, {qvga(100), 22, 44}, {qvga(93.75), 22, 44}, {qvga(75), 22, 44}, {qvga(60), 22, 44},
+                       {qvga(50), 43, 44}, {qvga(187.5 * 6 / 28), 22, 44}, {qvga(37.5), 22, 44}, {qvga(30), 22, 44}};
     int n_ = 0, loud_ = 0, size_ = 1;
     unsigned blocks_ = 0;
     bool calm_ = false, found_ = false;
-    double most_ = 0, period_ = 1, pos_ = 0, seen_ = 0, wave_[kSize][4] = {};
+    double told_ = 0, most_ = 0, period_ = 1, pos_ = 0, seen_ = 0, wave_[kSize][4] = {};
 };
 
 class MicClean {
@@ -87,9 +105,10 @@ public:
     static constexpr int kRate = 16000, kMaxCh = 4;
     static constexpr int H = 160;                       // all noise suppression works on 10 ms at a time, as Windows' sound engine does
     static constexpr int N = 512, V = 160, B = N / 2 + 1;  // our own looks at 32 ms, and one 10 ms fades into the next over V samples
+    static constexpr int kSide = 8;                        // half a millisecond, to put the microphones in step (steps())
     static constexpr int kNetDelay = 352;                  // RNNoise's (neural())
     // Samples from in to out. steady: process() always gets whole blocks of H; else it must always have H - 1 samples ready.
-    static constexpr int delayOf(int noise, bool steady) { return !noise ? 0 : (noise == kMicNoiseNeural ? kNetDelay : V) + (steady ? 0 : H - 1); }
+    static constexpr int delayOf(int noise, bool steady) { return !noise ? kSide : (noise == kMicNoiseNeural ? kSide + kNetDelay : V) + (steady ? 0 : H - 1); }
 
     MicClean() {
         const double pi = 3.14159265358979;
@@ -127,8 +146,9 @@ public:
         cfg_ = kNone;
         for (int c = 0; c < kMaxCh; c++) floor_[c] = Floor(), w_[c] = 1.0 / ch_;
         floorN_ = windows_ = 0, ref_ = 0;
-        whine_ = Whine();
+        whine_ = Whine(), video_ = 0;
     }
+    void video(double period) { tell_ = period; }  // see Whine::tell; from any thread
     double videoPeriod() const { return whine_.period(); }  // samples a video frame while its whine is taken away, else 0
     int delay() const { const uint32_t w = want_; return w & 1 ? delayOf(w >> 1 & 3, steady_) : 0; }
 
@@ -137,6 +157,7 @@ public:
     void process(const float *in, float *out, int frames) {
         const uint32_t want = want_;
         if (want != cfg_) apply(want);
+        if (const double p = tell_; p != video_) video_ = p, whine_.tell(p);
         if (!(cfg_ & 1)) {
             if (removed_) std::fill(out, out + (size_t)frames * ch_, 0.f);  // nothing
             else if (in != out) memcpy(out, in, sizeof(float) * frames * ch_);
@@ -162,6 +183,8 @@ private:
     static constexpr double kDrift = 0.0008, kKeep = 0.98;  // how fast the noise may change; how much of the frame before counts
     static constexpr int kWindow = kRate / 50;  // 20 ms: one step of the noise floor measurement
 
+    bool own() const { return !noise_ || noise_ == kMicNoiseNeural; }  // puts them in step by steps(); hop() does it for every frequency
+
     void give(double y) { if (ready_ < kRoom) out_[ready_++] = y; }
 
     void take(const float *in) {  // one sample of every microphone
@@ -174,9 +197,15 @@ private:
             floor_[c].energy += x[c] * x[c];
         }
         whine_.step(x, ch_);
+        for (int c = 0; c < ch_ && own(); c++) {
+            const double *now = line_[c] + 2 * kSide + floorN_;
+            line_[c][2 * kSide + floorN_] = x[c];
+            double y = 0;
+            for (int t = 0; t <= 2 * kSide; t++) y += step_[c][t] * now[-t];
+            a += w_[c] * y;
+        }
         started_ |= sound;  // digital silence before the microphone delivers is not its noise
         if (++floorN_ == kWindow) weigh();
-        for (int c = 0; c < ch_; c++) a += w_[c] * x[c];
         if (!noise_) { give(removed_ ? 0 : a); return; }
         if (!waited_ && started_) runs_ = true;  // only from the start of a block, so that blocks stay whole
         if (++waited_ == H) waited_ = 0;
@@ -232,7 +261,7 @@ private:
         memset(ola_, 0, sizeof ola_);
         if (noise_ == kMicNoiseNeural) rnnoise_init(net_, nullptr);  // allocates nothing
         memset(up_, 0, sizeof up_), memset(dry_, 0, sizeof dry_), memset(down_, 0, sizeof down_);
-        forget();
+        forget(), inStep(), memset(line_, 0, sizeof line_);
         started_ = runs_ = false, fill_ = waited_ = 0;
         ready_ = noise_ && !steady_ ? H - 1 : 0;
         std::fill(out_, out_ + ready_, 0.0);
@@ -241,11 +270,11 @@ private:
     // Every 20 ms: each microphone's noise floor (lowest smoothed level of the last 8 s), and from it its weight in
     // the average: 1 / noise power. Left out: a microphone 6 dB noisier than the median, or 20 dB quieter (dead).
     void weigh() {
-        double nf[kMaxCh], sorted[kMaxCh], t[kMaxCh], sum = 0;
+        double nf[kMaxCh], sorted[kMaxCh], t[kMaxCh], loud[kMaxCh], sum = 0;
         bool calm = started_;
         for (int c = 0; c < ch_; c++) {
             Floor &f = floor_[c];
-            double P = f.energy / kWindow;
+            const double P = loud[c] = f.energy / kWindow;
             f.energy = 0;
             if (P > 0) {
                 f.S = f.S > 0 ? 0.8 * f.S + 0.2 * P : P;
@@ -256,6 +285,11 @@ private:
             if (windows_ % 50 == 49) f.mins[windows_ / 50 % 8] = f.cur, f.cur = 1e9;
         }
         floorN_ = 0;
+        if (own()) {
+            if (w_[ref_] < 0.02) ref_ = (int)(std::max_element(w_, w_ + ch_) - w_), inStep();  // it went dead or noisy
+            if (loud[ref_] > 10 * nf[ref_] * nf[ref_]) steps();
+            for (int c = 0; c < ch_; c++) memmove(line_[c], line_[c] + kWindow, sizeof(double) * 2 * kSide);
+        }
         whine_.calm(calm, *std::max_element(nf, nf + ch_));
         if (!started_) return;
         std::sort(sorted, sorted + ch_);
@@ -264,6 +298,45 @@ private:
         const double k = std::max(0.01, 1.0 / (windows_ + 1));  // settles at once at the start, then changes over seconds
         for (int c = 0; c < ch_ && sum > 0; c++) w_[c] += k * (t[c] / sum - w_[c]);
         windows_++;
+    }
+
+    // Sound from the side reaches the microphones up to 2 samples apart, and a plain average then loses its treble (4 to 7 dB of
+    // a voice above 4 kHz). From every 20 ms of voice: how much later each hears it than ref_, by where the two are most alike
+    // over about the last second of voice, and with that a short filter that makes them as late as each other.
+    void steps() {
+        double e[kMaxCh][kWindow + 2 * kSide], power[kMaxCh] = {}, mean = 0;
+        for (int c = 0; c < ch_; c++)
+            for (int i = 1; i < kWindow + 2 * kSide; i++) e[c][i] = line_[c][i] - 0.97 * line_[c][i - 1], power[c] += e[c][i] * e[c][i];  // more treble
+        for (int c = 0; c < ch_; c++) {
+            if (c != ref_ && power[c] > 0 && power[ref_] > 0) {
+                for (int l = -kLate; l <= kLate; l++) {
+                    double s = 0;
+                    for (int i = kSide; i < kSide + kWindow; i++) s += e[ref_][i] * e[c][i + l];
+                    alike_[c][l + kLate] += 0.02 * (s / sqrt(power[c] * power[ref_]) - alike_[c][l + kLate]);
+                }
+                double best = 0.5, at = late_[c];  // less alike is an echo, or several sounds at once: that says little
+                for (int i = -40; i <= 40; i++) {  // between the samples too: up to 4 either way
+                    double s = 0;
+                    for (int l = -kLate; l <= kLate; l++) s += alike_[c][l + kLate] * part(i / 10.0 - l, kLate + 1);
+                    if (s > best) best = s, at = i / 10.0;
+                }
+                late_[c] += 0.1 * (at - late_[c]);
+            }
+            mean += w_[c] * late_[c];
+        }
+        for (int c = 0; c < ch_; c++) {
+            double sum = 0;
+            for (int t = 0; t <= 2 * kSide; t++) sum += step_[c][t] = part(t - kSide + late_[c] - mean, kSide + 1);
+            for (double &v : step_[c]) v /= sum;
+        }
+    }
+    static double part(double t, double wide) {  // of a sample at t from it
+        const double x = 3.14159265358979 * t;
+        return fabs(t) >= wide ? 0 : (fabs(t) < 1e-9 ? 1 : sin(x) / x) * (0.5 + 0.5 * cos(x / wide));
+    }
+    void inStep() {  // as if they were, until a voice is heard
+        memset(alike_, 0, sizeof alike_), memset(late_, 0, sizeof late_), memset(step_, 0, sizeof step_);
+        for (auto &s : step_) s[kSide] = 1;
     }
 
     void fft(cd *a, bool inverse) const {
@@ -456,6 +529,8 @@ private:
 
     std::atomic<uint32_t> want_{0};
     std::atomic<bool> removed_{false};
+    std::atomic<double> tell_{0};
+    double video_ = 0;
     double hum_[2] = {};
     uint32_t cfg_ = kNone;
     int ch_ = kMaxCh, noise_ = 0, ref_ = 0, fill_ = 0, waited_ = 0, ready_ = 0, floorN_ = 0;
@@ -467,6 +542,9 @@ private:
     Floor floor_[kMaxCh];
     Whine whine_;
     double w_[kMaxCh] = {};
+    static constexpr int kLate = 6;
+    double line_[kMaxCh][2 * kSide + kWindow] = {}, step_[kMaxCh][2 * kSide + 1] = {};  // the last samples; the filter that puts each in step
+    double alike_[kMaxCh][2 * kLate + 1] = {}, late_[kMaxCh] = {};
     Bands bands_[kMaxCh];
     cd hear_[kMaxCh][B];  // the voice at each microphone against ref_'s
     double own_[B], both_[B];  // the voice's power at ref_, and added in step

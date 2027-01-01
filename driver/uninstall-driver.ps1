@@ -5,7 +5,8 @@
   Run elevated. Deletes every driver-store package whose original INF name is ps3eye-winusb.inf and
   provider is CeeJay.dk (pnputil /delete-driver /uninstall), then removes certificates with our
   subject from LocalMachine Root and TrustedPublisher. Logged to uninstall-driver.log next to this
-  script. Exit code 0 = success (also when nothing was installed), 1 = failure.
+  script. Exit code 0 = success (also when nothing was installed), 3010 = the same, but
+  Windows needs a restart, 1 = failure.
 #>
 
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
@@ -32,12 +33,14 @@ try {
     $pkgs = @(Get-WindowsDriver -Online | Where-Object {
         (Split-Path $_.OriginalFileName -Leaf) -in 'ps3eye-winusb.inf', 'ps3eye-frameserver.inf' -and $_.ProviderName -eq 'CeeJay.dk' })
     if (-not $pkgs) { Log 'No ps3eye-winusb.inf or ps3eye-frameserver.inf package in the driver store.' }
+    $restart = $false
     foreach ($p in $pkgs) {
         $out = & "$env:SystemRoot\System32\pnputil.exe" /delete-driver $p.Driver /uninstall 2>&1
         $code = $LASTEXITCODE
         $out | ForEach-Object { Log "pnputil: $_" }
         Log "pnputil /delete-driver $($p.Driver) exit code $code"
         if ($code -notin 0, 3010) { throw "Could not remove $($p.Driver) (exit code $code)" }
+        if ($code -eq 3010) { $restart = $true }
     }
 
     # The frame server package's COM registration (AddReg is not undone when a package is removed).
@@ -56,7 +59,7 @@ try {
         }
     }
     Log 'Done.'
-    exit 0
+    exit $(if ($restart) { 3010 } else { 0 })
 }
 catch {
     Log "ERROR: $($_.Exception.Message)"

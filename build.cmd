@@ -1,9 +1,11 @@
 @echo off
 rem "build.cmd next" raises the build number (src\version.h) and builds both 64-bit and 32-bit: use it for every new build.
 rem Builds build\x64 (and build\x86 with "build.cmd x86"): ps3eye-camera.ax, "PS3 Eye Camera.exe" (settings app) and test tools.
+rem "build.cmd test" runs every test that needs no camera (tools\test.ps1).
 rem "build.cmd x64 mic" builds only the microphone effect, ps3eye-mic.dll.
 rem Needs Visual Studio (or its Build Tools) with C++ and the Windows SDK, and third_party\ (see README.md).
 setlocal
+if "%1"=="test" powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\test.ps1" & exit /b
 if not "%1"=="next" goto one
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\next-build.ps1" || exit /b 1
 call "%~f0" x64 || exit /b 1
@@ -19,7 +21,7 @@ cd /d "%~dp0"
 set BC=third_party\Windows-classic-samples\Samples\Win7Samples\multimedia\directshow\baseclasses
 set OUT=build\%ARCH%
 if not exist %OUT%\obj mkdir %OUT%\obj
-set CF=/nologo /MP3 /O2 /EHsc /MT /W3 /std:c++17 /DUNICODE /D_UNICODE /DNDEBUG /I%BC% /Fo%OUT%\obj\
+set CF=/nologo /MP3 /O2 /EHsc /MT /W3 /std:c++17 /DUNICODE /D_UNICODE /DNDEBUG /guard:cf /I%BC% /Fo%OUT%\obj\
 
 if not exist %OUT%\obj\baseclasses.lib (
   cl %CF% /c /wd4996 %BC%\*.cpp || exit /b 1
@@ -48,7 +50,7 @@ if exist %OUT%\ps3eye-camera.ax move /y %OUT%\ps3eye-camera.ax %OUT%\ps3eye-came
 rc /nologo /fo %OUT%\obj\ui.res src\ui.rc || exit /b 1
 cl %CF% /LD src\filter.cpp src\ui.cpp src\panel.cpp src\theme.cpp %CORE% %OUT%\obj\ui.res /Fe%OUT%\ps3eye-camera.ax /link /DEF:src\filter.def /MANIFEST:EMBED %OUT%\obj\baseclasses.lib strmiids.lib winmm.lib %LIBS% ole32.lib oleaut32.lib user32.lib gdi32.lib comctl32.lib shell32.lib || exit /b 1
 rc /nologo /fo %OUT%\obj\app.res src\app.rc || exit /b 1
-cl %CF% src\app.cpp src\panel.cpp src\theme.cpp %CORE% %OUT%\obj\app.res %OUT%\obj\rnnoise.lib /Fe"%OUT%\PS3 Eye Camera.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED %LIBS% ole32.lib user32.lib gdi32.lib comctl32.lib shell32.lib d2d1.lib d3d11.lib dwrite.lib dwmapi.lib || exit /b 1
+cl %CF% src\app.cpp src\panel.cpp src\theme.cpp src\darkwindow.cpp %CORE% %OUT%\obj\app.res %OUT%\obj\rnnoise.lib /Fe"%OUT%\PS3 Eye Camera.exe" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED %LIBS% ole32.lib user32.lib gdi32.lib comctl32.lib shell32.lib d2d1.lib d3d11.lib dwrite.lib dwmapi.lib || exit /b 1
 rem Media Foundation source for Windows' Frame Server (custom media source), and its direct test.
 cl %CF% /LD src\mfsource.cpp %CORE% /Fe%OUT%\ps3eye-mfsource.dll /link /DEF:src\mfsource.def %LIBS% mfplat.lib mfuuid.lib ole32.lib user32.lib gdi32.lib shell32.lib || exit /b 1
 cl %CF% src\mftest.cpp /Fe%OUT%\mftest.exe /link mfplat.lib mfreadwrite.lib mfuuid.lib mf.lib ole32.lib advapi32.lib || exit /b 1

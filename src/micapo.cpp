@@ -107,9 +107,9 @@ public:
         // The camera only has this format. Anything else passes unchanged rather than being cleaned wrongly.
         clean_ = SUCCEEDED(hr) && f.fFramesPerSecond == MicClean::kRate && ch_ >= 1 && ch_ <= MicClean::kMaxCh;
         engine_.reset(clean_ ? ch_ : 1, true);  // Windows gives 10 ms at a time: whole blocks
-        engine_.set(settings());
+        follow();
         stopWatching();
-        MicLight::get().start(), lit_ = true;
+        light_ = &MicLight::on(port_), light_->start();
         stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (clean_ && stop_) watcher_ = std::thread([this] { watch(); });
         return S_OK;
@@ -119,7 +119,7 @@ public:
         return CBaseAudioProcessingObject::UnlockForProcess();
     }
     STDMETHODIMP_(void) APOProcess(UINT32, APO_CONNECTION_PROPERTY **in, UINT32, APO_CONNECTION_PROPERTY **out) override {
-        MicLight::get().heard();
+        if (MicLight *l = light_) l->heard();
         const UINT32 n = in[0]->u32ValidFrameCount;
         auto *src = (float *)in[0]->pBuffer, *dst = (float *)out[0]->pBuffer;
         out[0]->u32ValidFrameCount = n;
@@ -140,23 +140,26 @@ public:
 
 private:
     // Which camera is on the port can change while we run. Not told which port: the camera picked in the settings app.
-    Settings settings() const { return loadSettings(port_.empty() ? chosenCamera() : cameraOn(port_)); }
+    void follow() {
+        const std::wstring camera = port_.empty() ? chosenCamera() : cameraOn(port_);
+        engine_.set(loadSettings(camera)), engine_.video(videoOf(camera));
+    }
 
     // Follows the settings app while sound runs. Own thread, as reading the registry has no place on the audio thread.
     void watch() {
         SettingsWatch w;  // made here: the notification belongs to the thread that asks for it
         HANDLE h[2] = {stop_, w.event()};
-        engine_.set(settings());
+        follow();
         while (WaitForMultipleObjects(2, h, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
             w.rearm();
-            engine_.set(settings());
+            follow();
         }
     }
     void stopWatching() {
         if (stop_) SetEvent(stop_);
         if (watcher_.joinable()) watcher_.join();
         if (stop_) CloseHandle(stop_), stop_ = nullptr;
-        if (lit_) MicLight::get().stop(), lit_ = false;
+        if (light_) light_->stop(), light_ = nullptr;
     }
 
     IUnknown *outer_;
@@ -166,7 +169,7 @@ private:
     bool clean_ = false;
     MicClean engine_;
     HANDLE stop_ = nullptr;
-    bool lit_ = false;  // our start() of the light is still to be stopped
+    MicLight *light_ = nullptr;  // while our start() of it is still to be stopped
     std::thread watcher_;
 };
 

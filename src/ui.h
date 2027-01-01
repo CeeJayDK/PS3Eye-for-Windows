@@ -4,6 +4,7 @@
 #define IDD_PAGE 100
 #define IDD_WINDOW 101
 #define IDS_TITLE 102
+#define PAGE_HEIGHT 210  // Panel::kHeight; ui.cpp checks that they are the same
 
 #ifndef RC_INVOKED
 #include <streams.h>

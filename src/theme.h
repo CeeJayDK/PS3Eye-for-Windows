@@ -10,6 +10,10 @@ constexpr COLORREF kBack = RGB(37, 39, 43), kSurface = RGB(46, 49, 54), kText = 
                    kBorder = RGB(85, 91, 101), kAccent = RGB(85, 182, 233), kPressed = RGB(66, 71, 79), kClose = RGB(196, 72, 72);
 bool on();                  // false in high contrast
 void window(HWND parent);   // the background and texts of a window that holds controls, or a dialog
+// A dialog of our own with nothing in it; proc adds the controls on WM_INITDIALOG and then calls fit with the size in dialog units.
+INT_PTR dialog(HWND parent, const wchar_t *title, DLGPROC proc, LPARAM lp);
+void fit(HWND dlg, int w, int h);  // also puts it in the middle of its parent's window
+bool ask(HWND parent, const wchar_t *title, const wchar_t *heading, const wchar_t *text, const wchar_t *yes = L"OK");  // instead of Windows' message box; false: Cancel
 void control(HWND c);       // draws this button, check box, slider, drop-down menu or tab row
 void frame(HWND top);       // Windows' title bar, dark: for dialogs
 // A title bar of our own, as MonitorMage has: 36 high, part of the window's client area, so there is room for buttons in it.
@@ -21,6 +25,7 @@ RECT placeBar(HWND top);  // on WM_SIZE. Returns the free part, between the titl
 int barButtonWidth(HWND top);            // with the space after it
 void placeButton(HWND button, int x);    // a barButton of the program's own
 void tip(HWND control, const wchar_t *text);  // a text that shows while the mouse rests on it
+void tipLook(HWND tooltip);  // for one that a control made by itself
 HWND tips(HWND owner);  // for many of them, which can be turned off together (TTM_ACTIVATE)
 void tip(HWND tips, HWND control, const wchar_t *text, const RECT *part = nullptr);  // part: only there, in the control's coordinates
 void idle(HWND checkBox, bool on);    // looks greyed out, but can still be clicked: it is on and does nothing now

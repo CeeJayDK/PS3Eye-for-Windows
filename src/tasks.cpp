@@ -30,12 +30,12 @@ void PreviewWriter::frame(const uint8_t *bayer, int w, int h, int fps, const Cam
     }
     if (GetTickCount64() - (ULONGLONG)hdr_->readerTick > 3000) { close(); return; }  // the window closed
     if (wcsncmp(hdr_->camera, cam.id().c_str(), 64)) return;  // it looks at another camera
-    if ((uint64_t)w * h > hdr_->capacity) return;  // the reader sets the size; never write past it
+    if ((uint64_t)w * h > (std::min)(hdr_->capacity, (uint32_t)(kMaxW * kMaxH))) return;  // the reader's word for it, and never past what is mapped here
     InterlockedIncrement(&hdr_->seq);
-    hdr_->w = w, hdr_->h = h, hdr_->fps = fps;
+    hdr_->w = w, hdr_->h = h, hdr_->fps = fps | (cam.askedWidth() == Camera::kNarrow) << 16;
     hdr_->wb[0] = live.red, hdr_->wb[1] = live.green, hdr_->wb[2] = live.blue;
     hdr_->exposure = live.exposure, hdr_->gain = live.gain, hdr_->lift = live.lift, hdr_->reserve = live.reserve;
-    hdr_->lines = live.lines, hdr_->turn = live.turn, hdr_->light = live.light, hdr_->own = live.own, hdr_->redTimes = live.redTimes, hdr_->blueTimes = live.blueTimes;
+    hdr_->lines = live.lines, hdr_->turn = live.turn, hdr_->light = live.light, hdr_->own = live.own, hdr_->redTimes = live.redTimes, hdr_->blueTimes = live.blueTimes, hdr_->squeezed = live.squeezed;
     memcpy(hdr_ + 1, bayer, (size_t)w * h);
     InterlockedIncrement(&hdr_->seq);
     SetEvent(event_);
@@ -69,11 +69,11 @@ bool PreviewReader::read(std::vector<uint8_t> &out, int &w, int &h, int &fps, st
         LONG s = hdr_->seq;
         if ((s & 1) || s == lastSeq_) return false;
         int fw = hdr_->w, fh = hdr_->h;
-        if (fw <= 0 || fh <= 0 || fw > kMaxW || fh > kMaxH) return false;  // written by another process
+        if ((fw != 320 && fw != 640) || fh != fw * 3 / 4) return false;  // written by another process
         out.resize((size_t)fw * fh);
         memcpy(out.data(), hdr_ + 1, out.size());
-        fps = hdr_->fps;
-        live = {hdr_->exposure, hdr_->gain, hdr_->wb[0], hdr_->wb[1], hdr_->wb[2], hdr_->lift, hdr_->reserve, hdr_->lines, hdr_->turn, hdr_->light, hdr_->own, hdr_->redTimes, hdr_->blueTimes};
+        fps = hdr_->fps & 0xFFFF, narrow_ = hdr_->fps >> 16 & 1;
+        live = {hdr_->exposure, hdr_->gain, hdr_->wb[0], hdr_->wb[1], hdr_->wb[2], hdr_->lift, hdr_->reserve, hdr_->lines, hdr_->turn, hdr_->light, hdr_->own, hdr_->redTimes, hdr_->blueTimes, hdr_->squeezed != 0};
         if (!(live.lift >= 1 && live.lift <= 32)) live.lift = 1;  // written by another process
         if (!(live.reserve >= 1 && live.reserve <= 2)) live.reserve = 1;
         if (!(live.light > 0 && live.light <= 1000 && live.turn >= Camera::kNoTurn && live.turn <= Camera::kShort)) live.light = 1, live.turn = Camera::kNoTurn;
@@ -285,34 +285,62 @@ bool biasMap(const std::vector<float> &a, const std::vector<float> &b, const std
     return true;
 }
 
-const std::vector<std::pair<int, int>> kDarkModes = {{640, 120}, {640, 100}, {640, 90}, {640, 75}, {640, 60}, {640, 50}, {640, 33}, {640, 30}, {640, 15},
+// For bias frames: what apps are offered.
+static const DarkModes kBiasModes = {{640, 135}, {640, 120}, {640, 100}, {640, 90}, {640, 75}, {640, 60}, {640, 50}, {640, 33}, {640, 30}, {640, 15},
     {320, 375}, {320, 300}, {320, 250}, {320, 225}, {320, 187}, {320, 150}, {320, 125}, {320, 100}, {320, 90}, {320, 75}, {320, 60}, {320, 30}};
 
-bool biasWanted(const std::wstring &camera) {
-    return std::any_of(kDarkModes.begin(), kDarkModes.end(), [&](auto m) { return !hasDark(camera, m.first, m.second); });
+DarkModes biasModes(const std::wstring &camera) {
+    DarkModes modes;
+    for (auto m : kBiasModes) if (!hasDark(camera, m.first, m.second)) modes.push_back(m);
+    return modes;
 }
 
-int captureDark(Camera &cam, int width, int fps, bool all, const std::function<bool(const DarkProgress &)> &progress, bool bias) {
+DarkMode darkMode(int width, int fps) {
+    if (width == Camera::kNarrow) width = 640;  // the middle of those
+    return {width, darkRate(width, Camera::rateFor(width, fps))};
+}
+
+DarkModes darkModes() {
+    DarkModes modes;
+    for (int w : {640, 320})
+        for (int f : Camera::rates(w))
+            if (const DarkMode m = darkMode(w, f); std::find(modes.begin(), modes.end(), m) == modes.end()) modes.push_back(m);
+    return modes;
+}
+
+void darkOrder(const std::wstring &camera, DarkModes &modes, DarkMode now) {
+    std::stable_partition(modes.begin(), modes.end(), [&](const DarkMode &m) { return m == now; });
+    std::stable_partition(modes.begin(), modes.end(), [&](const DarkMode &m) { return darkState(camera, m.first, m.second) != kDarkSaved; });
+}
+
+// The map's own noise is subtracted too, as a pattern that never moves: at gain 63 (about 25 codes a frame in the dark) 128
+// frames leave 2.2 codes, 1024 leave 0.8, 2048 leave 0.6.
+struct DarkPlan { int w, fps, frames; std::vector<int> exposures; double seconds; };
+static const int kLevel = 128;  // frames for each black level
+
+static DarkPlan darkPlan(int w, int fps, bool alone) {
+    DarkPlan p = {w, fps, 0, {w == 320 ? 276 : 508}, 0};  // where automatic exposure stops
+    // These have a sliding part, see DarkMaps. The steps between have no divisor in common with a frame's 510 lines, else rows
+    // would fall into groups that say nothing about each other.
+    if (w == 640 && fps >= 60) p.exposures = {508, 401, 243, 96};
+    const int seconds = alone ? 30 : p.exposures.size() > 1 ? 30 : 15;
+    p.frames = (std::min)(2400, (std::max)(256, fps * seconds)) / (int)p.exposures.size();
+    p.seconds = (2 * kLevel + p.frames * p.exposures.size()) / Camera::exactRate(w, fps);
+    return p;
+}
+
+double darkSeconds(const DarkModes &modes) {
+    double s = 0;
+    for (auto [w, f] : modes) s += darkPlan(w, f, modes.size() == 1).seconds + 1;  // the starts
+    return s;
+}
+
+int captureDark(Camera &cam, const DarkModes &modes, const std::function<bool(const DarkProgress &)> &progress, bool bias) {
     if (cam.camera().empty()) cam.recognise();
-    std::vector<std::pair<int, int>> modes = kDarkModes;
-    const std::pair<int, int> first = {width, darkRate(width, Camera::rateFor(width, fps))};
-    if (!all) modes.clear();
-    modes.erase(std::remove(modes.begin(), modes.end(), first), modes.end());
-    modes.insert(modes.begin(), first);
-    if (all && bias) modes.erase(std::remove_if(modes.begin(), modes.end(), [&](auto m) { return hasDark(cam.camera(), m.first, m.second); }), modes.end());
-    // The map's own noise is subtracted too, as a pattern that never moves: at gain 63 (about 25 codes a frame in the dark) 128
-    // frames leave 2.2 codes, 1024 leave 0.8, 2048 leave 0.6.
-    struct Plan { int w, fps, frames; std::vector<int> exposures; };
-    std::vector<Plan> plans;
+    std::vector<DarkPlan> plans;
     double total = 0, gone = 0;  // seconds
-    const int kLevel = 128;      // frames for each black level
     for (auto [mw, mf] : modes) {
-        Plan p = {mw, mf, 0, {mw == 320 ? 276 : 508}};  // where automatic exposure stops
-        // These have a sliding part, see DarkMaps. The steps between have no divisor in common with a frame's 510 lines, else rows
-        // would fall into groups that say nothing about each other.
-        if (mw == 640 && mf >= 60) p.exposures = {508, 401, 243, 96};
-        const int seconds = (all ? 15 : 30) * (p.exposures.size() > 1 && all ? 2 : 1);
-        p.frames = (std::min)(2400, (std::max)(256, mf * seconds)) / (int)p.exposures.size();
+        DarkPlan p = darkPlan(mw, mf, modes.size() == 1);
         if (bias) p.frames = (std::min)(400, (std::max)(64, mf * 4)), p.exposures = {1, 5};
         total += (bias ? p.frames * 1.25 : 2 * kLevel + p.frames * p.exposures.size()) / (double)mf;
         plans.push_back(p);
@@ -333,12 +361,14 @@ int captureDark(Camera &cam, int width, int fps, bool all, const std::function<b
         cam.setAuto(v);
         acc.assign(np, 0);
         int64_t q;
-        for (int i = 0; i < 8; i++) cam.takeFrame(&q, 1000);  // the new values take a frame or two
         int n = 0;
-        for (int i = 0; i < want; i++, gone += 1.0 / cam.fps()) {
-            if (i % 16 == 0 && !progress({(std::min)(99, (int)(gone * 100 / total)), w, cam.fps(), done + 1, (int)plans.size()})) { result = kDarkStopped; return false; }
+        const int ask = (std::max)(1, cam.fps() / 8);  // Stop is heard within an eighth of a second, or a frame
+        for (int i = -8; i < want; i++) {  // the new values take a frame or two
+            if (i % ask == 0 && !progress({(std::min)(99, (int)(gone * 100 / total)), w, cam.fps(), done + 1, (int)plans.size()})) { result = kDarkStopped; return false; }
             const uint8_t *b = cam.takeFrame(&q, 1000);
             if (!b && cam.dead()) break;  // unplugged
+            if (i < 0) continue;
+            gone += 1.0 / cam.fps();
             if (!b) continue;
             for (int p = 0; p < np; p++) acc[p] += (std::min)(Camera::linear(b[p]), (int16_t)16383);
             n++;
@@ -354,7 +384,7 @@ int captureDark(Camera &cam, int width, int fps, bool all, const std::function<b
     };
     // Everything saved is as at the highest step, also where the sensor doesn't go that far.
     auto up = [&] { return gainOf(Camera::kMostStep) / gainOf(cam.mostStep()); };
-    for (const Plan &pl : plans) {
+    for (const DarkPlan &pl : plans) {
         if (bias) {
             cam.darkCapture = Camera::kBlackCapture;
             cam.setSettings(s);
@@ -476,7 +506,7 @@ int capturePixels(Camera &cam, const std::function<bool(const DarkProgress &)> &
         int count[4] = {};
         int64_t q;
         for (int i = -20; i < frames; i++, gone += 1.0 / fps) {
-            if (i % 16 == 0 && !progress({(std::min)(99, (int)(gone * 100 / total)), w, fps, 1, 1})) { result = kDarkStopped; return -1.0; }
+            if (i % (std::max)(1, fps / 8) == 0 && !progress({(std::min)(99, (int)(gone * 100 / total)), w, fps, 1, 1})) { result = kDarkStopped; return -1.0; }
             const uint8_t *b = cam.takeFrame(&q, 1000);
             if (!b && cam.dead()) break;
             if (!b || i < 0) continue;
@@ -578,6 +608,54 @@ bool AutoControl::Wanted::see(double says, double noise, double t) {
     return true;
 }
 
+double Motion::frame(const uint8_t *bayer, int w, int h, int made) {
+    const int c = w / kW;
+    std::vector<uint8_t> now(kW * kH), was(std::move(was_));
+    for (int y = 0; y < kH; y++) for (int x = 0; x < kW; x++) {  // green, 8 to 32 pixels
+        int sum = 0;
+        for (int r = 0; r < c; r++) for (const uint8_t *p = bayer + (size_t)(y * c + r) * w + x * c + (r & 1), *end = p + c; p < end; p += 2) sum += *p;
+        now[y * kW + x] = (uint8_t)(sum * 2 / (c * c));
+    }
+    // Only the pattern counts: a screen or a lamp's bands change the brightness of a place without anything moving.
+    const std::vector<uint8_t> is(now);
+    for (int y = 0; y < kH; y++) {
+        const int y0 = (std::max)(y - 4, 0), y1 = (std::min)(y + 4, kH - 1);
+        int column[kW] = {}, sum = 0, from = 0, to = -1;
+        for (int r = y0; r <= y1; r++) for (int x = 0; x < kW; x++) column[x] += is[r * kW + x];
+        for (int x = 0; x < kW; x++) {
+            while (to < (std::min)(x + 4, kW - 1)) sum += column[++to];
+            while (from < x - 4) sum -= column[from++];
+            now[y * kW + x] = (uint8_t)(std::min)((std::max)(128 + is[y * kW + x] - sum / ((to - from + 1) * (y1 - y0 + 1)), 0), 255);
+        }
+    }
+    const bool same = made == made_ && (int)was.size() == kW * kH && h == kH * c;
+    was_ = now, made_ = made;
+    if (!same) return -1;
+    int votes[2 * kFar + 3][2 * kFar + 3] = {};  // windows that moved so; with an empty edge
+    for (int y = 0; y + 6 <= kH; y += 3) for (int x = 0; x + 8 <= kW; x += 4) {
+        auto off = [&](int dx, int dy) {  // how badly this window fits what was dx, dy away
+            __m128i s = _mm_setzero_si128();
+            for (int r = 0; r < 6; r++) s = _mm_add_epi32(s, _mm_sad_epu8(_mm_loadl_epi64((const __m128i *)&now[(y + r) * kW + x]), _mm_loadl_epi64((const __m128i *)&was[(y + r + dy) * kW + x + dx])));
+            return _mm_cvtsi128_si32(s);
+        };
+        const int here = off(0, 0);
+        if (here < 2 * 48) continue;  // under 2 codes: noise
+        int best = here, bx = 0, by = 0;
+        for (int dy = (std::max)(-kFar, -y); dy <= kFar && y + dy + 6 <= kH; dy++) for (int dx = (std::max)(-kFar, -x); dx <= kFar && x + dx + 8 <= kW; dx++)
+            if (const int o = off(dx, dy) + 6 * (abs(dx) + abs(dy)); o < best)  // the nearest of places that fit alike
+                best = o, bx = dx, by = dy;
+        if (best * 2 > here) continue;
+        votes[by + kFar + 1][bx + kFar + 1]++;
+    }
+    double fast = 0;  // the fastest that several windows agree on: what only flickers finds places that fit too, but all over
+    for (int y = 1; y <= 2 * kFar + 1; y++) for (int x = 1; x <= 2 * kFar + 1; x++) {
+        int n = 0;
+        for (int r = -1; r <= 1; r++) for (int c = -1; c <= 1; c++) n += votes[y + r][x + c];
+        if (votes[y][x] && n >= kAgree) fast = (std::max)(fast, sqrt((double)((x - kFar - 1) * (x - kFar - 1) + (y - kFar - 1) * (y - kFar - 1))));
+    }
+    return fast;
+}
+
 bool AutoControl::helps(const RawStats &st, double had, double times, bool on) {
     auto share = [&](double light) {  // of the picture that is at least so bright, in a frame of the right brightness
         return (double)st.over[(std::min)((int)lround(Camera::encodedAt((Processor::blackIn + (Camera::linear(250) - Processor::blackIn) * (std::min)(light * had, 1.0)) / 64)), 250)];
@@ -642,8 +720,23 @@ void AutoControl::keep(Kept &k) const {
 void AutoControl::frame(const uint8_t *bayer, int w, int h, int fps, Camera &cam, const Settings &s, const Camera::Live *made) {
     bool ae = s.autoExposure != 0, awb = s.whiteBalance == kWbAuto, kel = s.whiteBalance == kWbKelvin;
     if (!ae && !awb && !kel) return;
-    if (++tick_ < 3) return;
+    const bool looks = ae && s.quick && !s.lowLatency;
+    if (++tick_ < 3 && !looks) return;
     const Camera::Live l = made ? *made : cam.live();
+    if (looks) {
+        // A smear of about 7 pixels is where a shorter exposure's grain begins to be the lesser evil, in good light (calculated from both
+        // cameras' noise, 31 December: half the exposure 1.45 times, a quarter 2.4 times as much). Only as far as the sensor's gain makes up
+        // for it: beyond, and in dim light, the grain is worse than the smear. Two or four times, as each new gain makes black be learnt anew.
+        // Not while two exposures take turns: the long one can only be a whole frame (Camera::plan).
+        const double cells = l.turn ? 0 : motion_.frame(bayer, w, h, l.exposure << 8 | l.gain), most = mostLines(cam.frameLines(), fps, s), light = exposure_ * extra_;
+        const double smear = cells * fmin(light, most) / cam.frameLines() * 8;  // in pixels of 640 x 480, with the usual exposure
+        int to = smear > 14 ? 4 : smear > 7 ? 2 : 1;
+        while (to > 1 && fmin(light, most_) * to > fmin(light, most) * kMostGain * 1.02) to /= 2;
+        if (l.turn) quick_ = 1;
+        else if (cells >= 0 && to >= quick_) quick_ = to, still_ = 0;
+        else if (++still_ > fps * 3 / 2) quick_ = to, still_ = 0;
+        if (tick_ < 3) return;
+    } else quick_ = 1;
     // The camera knows what each frame was made with, so also one from before the last change tells how much light the scene asks for.
     if (ae && sent_.lines >= 0 && !known_) {
         if (l.exposure != sent_.lines && tick_ < 30) return;
@@ -742,8 +835,14 @@ void AutoControl::frame(const uint8_t *bayer, int w, int h, int fps, Camera &cam
         }
         const double goal = fmax(fmin(exposure_ * fmin(more, kMostExtra), most_) / exposure_, 1);  // the sensor's, not only lifted
         if (known_) extra_ = fmin(fmax(goal, extra_ * 0.95), extra_ * 1.02);
-        if (step || extra_ != had) {
-            divide(v, exposure_ * extra_, most_, w, fps, lines, maxLines, s);
+        if (step || extra_ != had || quick_ != wasQuick_) {
+            double longest = maxLines;
+            if (quick_ > 1) {
+                longest = fmin(exposure_ * extra_, maxLines) / quick_;
+                // Whole cycles of the light if they are nearly as short, or if the bands of a part of one would stay.
+                if (const int hz = mainsHz(s)) if (const double cycle = lines * Camera::exactRate(w, fps) / (2.0 * hz); longest < cycle && (longest > 0.7 * cycle || !bandPeriod(s, w, fps))) longest = fmin(cycle, maxLines);
+            }
+            divide(v, exposure_ * extra_, most_, w, fps, lines, longest, s), wasQuick_ = quick_;
         }
     }
     if (awb) {

@@ -12,7 +12,7 @@ need: you don't have to install any other driver.
 ## What it does
 
 **Camera**
-- 640 × 480 at up to 120 fps, 320 × 240 at up to 375 fps, and 640 × 360 (16:9) or 640 × 400 (16:10), the middle of the picture, at up to 120 fps.
+- 640 × 480 at up to 150 fps, 320 × 240 at up to 375 fps, and 640 × 360 (16:9) or 640 × 400 (16:10), the middle of the picture. At 150 fps the camera compresses the picture; 576 × 432 and 576 × 324 (16:9) are 150 fps without that.
 - Low delay: the picture is made while it still arrives over USB, straight into the program's buffer. Without the noise
   filter it is ready 0.1 to 0.2 ms after its last data. A *Low latency* setting for eye and motion tracking also keeps
   the exposure short.
@@ -22,8 +22,9 @@ need: you don't have to install any other driver.
 - Dark frames, bias frames and flat frames, as in astrophotography, against stripes, specks and grain that stays in place, and lens shading correction.
 - *Two exposures in turn (HDR)* for windows and lamps in the picture.
 - Contrast, shadows, highlights, gamma, levels, vibrance, LumaSharpen and a camera look, with a live histogram and curve.
-- Several cameras: programs see two at a time, each with its own name and its own settings, also for its microphones. A camera
-  keeps them, its number and its dark frames when it moves to another USB port.
+- As many cameras at once as USB can carry (16 in DirectShow programs), each with its own name and its own settings, also for its microphones. A camera
+  keeps them, its number and its dark frames when it moves to another USB port. *Less USB data* makes a camera send about a
+  sixth as much (up to a third in dim light), in every mode: for many cameras, or USB ports that can't carry so much. Tested with two; four and more should work but are untested.
 
 **Microphone**
 - Combines the camera's four microphones into one clear voice for every program (64-bit Windows).
@@ -31,7 +32,8 @@ need: you don't have to install any other driver.
 - A live sound graph, and a test recording that plays back while you change the settings.
 
 **The lights stay honest.** Red means the camera is recording; blinking red means the microphone is. There is no setting to
-turn that off, so nobody else can use one to film you unnoticed.
+turn that off, so nobody can hide a recording by changing a setting. It is no protection against a program written to spy:
+Windows lets any program on your PC talk to the camera directly. Apps that ask for the untouched microphone don't make it blink.
 
 ## Install
 
@@ -48,8 +50,12 @@ Microsoft, the setup makes a certificate on your PC, signs with it once, and del
 - Tested on one PC, with Windows 10 (64-bit, 22H2) and two cameras. **Windows 11 is not tested yet.**
 - Programs that use only Media Foundation, such as Windows' own Camera app, need a larger driver package
   (`driver/frameserver`). The setup installs it on 64-bit Windows 10, and asks first on Windows 11 until it is tested there.
+- Any processor that runs Windows 10 will do (it needs SSE2). One with AVX2, most since 2013, makes the very same picture with less work.
+  When one core can't keep up, up to three share each picture.
 - The microphone clean-up needs 64-bit Windows.
 - One program at a time can use a camera.
+
+Found a bug, or have an idea? [Open an issue](https://github.com/CeeJayDK/PS3Eye-for-Windows/issues).
 
 ## Build
 
@@ -76,7 +82,7 @@ Then build both the 64-bit and 32-bit parts, and the setup into `build\`:
 .\installer\build-setup.cmd
 ```
 
-`build\x64\eyetest.exe selftest` checks the picture code and needs no camera.
+`.\build.cmd test` runs all the tests that need no camera: the picture code, the settings, the microphone clean-up and the settings window.
 
 ### Version numbers
 
@@ -92,7 +98,7 @@ with every public release and the third with every build.
 | `src/filter.cpp` | The DirectShow camera that programs see |
 | `src/mfsource.cpp` | The same for Media Foundation, through Windows' Frame Server |
 | `src/micclean.h`, `src/micapo.cpp` | The microphone clean-up and the Windows audio effect that runs it |
-| `src/app.cpp`, `src/panel.*`, `src/theme.*` | The settings app |
+| `src/app.cpp`, `src/panel.*`, `src/darkwindow.*`, `src/theme.*` | The settings app |
 | `src/settings.*`, `src/names.h` | Settings in the registry, and the cameras' names |
 | `src/*test.cpp`, `tools/paneltest` | Tests |
 | `driver/`, `installer/` | Driver packages, their scripts, and the setup |
